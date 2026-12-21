@@ -6,7 +6,8 @@
     "node": ">=18.0.0"
   },
   "scripts": {
-    "start": "node index.js"
+    "start": "PATH=${N_PREFIX:-$HOME/n}/n/versions/node/22.21.1/bin:$PATH node index.js",
+    "dev": "PATH=${N_PREFIX:-$HOME/n}/n/versions/node/22.21.1/bin:$PATH node index.js"
   },
   "dependencies": {
     "ws": "^8.18.0",

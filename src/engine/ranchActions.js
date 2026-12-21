@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { CONFIG } from '../../config.js';
 import { fetchFriends } from './friendList.js';
 
@@ -6,10 +8,52 @@ const RANCH_SVC = 'gamepb.animalpb.RanchService';
 const HOMESTEAD_SVC = 'gamepb.homesteadpb.HomesteadService';
 const FEED_SVC = 'gamepb.homesteadpb.FeedMachineService';
 const ITEM_SVC = 'gamepb.itempb.ItemService';
+const SHOP_SVC = 'gamepb.shoppb.ShopService';
 const TASK_SVC = 'gamepb.taskpb.TaskService';
-const FRIEND_SVC = 'gamepb.friendpb.FriendService';
 const VISIT_SVC = 'gamepb.visitpb.VisitService';
 const FRIEND_SCAN_INTERVAL_MS = 10 * 60 * 1000;
+
+function loadAnimalTables() {
+  const animalMap = new Map();
+  const cubMap = new Map();
+  try {
+    const animalPath = path.resolve(process.cwd(), 'data', 'MCAnimalConfig.json');
+    const mutationPath = path.resolve(process.cwd(), 'data', 'MCAnimalMutation.json');
+    const animals = fs.existsSync(animalPath) ? JSON.parse(fs.readFileSync(animalPath, 'utf-8')) : [];
+    const mutations = fs.existsSync(mutationPath) ? JSON.parse(fs.readFileSync(mutationPath, 'utf-8')) : [];
+
+    for (const row of animals) {
+      const husbandryType = row.husbandry_type === '窝' ? 1 : 2;
+      const entry = {
+        id: Number(row.id),
+        name: row.name || `动物#${row.id}`,
+        husbandryType,
+        cubItemId: Number(row.cub_item_id || 0),
+        shineItemId: Number(row.shine_item_id || 0),
+      };
+      animalMap.set(entry.id, entry);
+      if (entry.cubItemId > 0) {
+        cubMap.set(entry.cubItemId, { ...entry, giantCubItemId: 0, shineCubItemId: 0 });
+      }
+      if (entry.shineItemId > 0) {
+        cubMap.set(entry.shineItemId, { ...entry, giantCubItemId: 0, shineCubItemId: entry.shineItemId });
+      }
+    }
+
+    for (const m of mutations) {
+      const base = animalMap.get(Number(m.animal_id));
+      const giantId = Number(m.giant_cub_item_id || 0);
+      if (base && giantId > 0) {
+        cubMap.set(giantId, { ...base, giantCubItemId: giantId, shineCubItemId: 0 });
+      }
+    }
+  } catch {
+    // 配置缺失时不影响其他牧场功能
+  }
+  return { animalMap, cubMap };
+}
+
+const { animalMap, cubMap } = loadAnimalTables();
 
 function shuffle(arr) {
   const list = arr.slice();
@@ -79,7 +123,7 @@ export class RanchActions {
       cells = await this.client.call(HOMESTEAD_SVC, 'AllCells', {});
     }
 
-    const facilities = cells?.facilities || [];
+    let facilities = cells?.facilities || [];
     let ops = 0;
 
     // 1. 清理牧场污物/蚊虫
@@ -110,6 +154,12 @@ export class RanchActions {
       await this.client.call(ANIMAL_SVC, 'HarvestRanch', { op: 1 }).catch(() => {});
       ops += 1;
       this.log('[牧场] 已执行一键收获');
+
+      // 收获后刷新一次设施状态，立即感知刚腾出来的空窝/空棚
+      const refreshed = await this.client.call(HOMESTEAD_SVC, 'AllCells', {}).catch(() => null);
+      if (refreshed?.facilities) {
+        facilities = refreshed.facilities;
+      }
     }
 
     // 3. 触发可生产动物生产
@@ -128,7 +178,7 @@ export class RanchActions {
       this.log('[牧场] 已触发动物生产');
     }
 
-    // 4. 自动往牧草机补充牧草 (item_id=7001) & 出售牧场产物
+    // 4. 读取牧场背包（供自动补养、补牧草、卖产物共用）
     const bag = await this.client
       .call(
         ITEM_SVC,
@@ -142,6 +192,12 @@ export class RanchActions {
       )
       .catch(() => null);
 
+    // 5. 自动补养（优先放养背包幼崽，空位仍不足时从牧场商店 shop_id=5 自动购买并放养）
+    if (CONFIG.farm.autoRanchBreed && bag) {
+      ops += await this.breedEmptyPens(facilities, bag);
+    }
+
+    // 6. 自动往牧草机补充牧草 (item_id=7001) & 出售牧场产物
     if (bag) {
       const physicalItems = bag.physical_items || [];
       const grassItem = physicalItems.find((it) => Number(it.id) === 7001 && !it.is_locked);
@@ -202,7 +258,7 @@ export class RanchActions {
       }
     }
 
-    // 5. 领取牧场任务奖励
+    // 7. 领取牧场任务奖励
     const taskReply = await this.client.call(TASK_SVC, 'TaskInfo', { global_scene_id: 2 }).catch(() => null);
     const ranchTasks = [
       ...(taskReply?.task_info?.tasks || []),
@@ -229,6 +285,138 @@ export class RanchActions {
     if (ops > 0) {
       this.log(`[牧场] 本轮牧场巡查完成，共执行 ${ops} 次操作`);
     }
+  }
+
+  async breedEmptyPens(facilities, bag) {
+    const pens = facilities
+      .filter((f) => f.state === 1 && f.ranch && Number(f.ranch.animal_count || 0) < Number(f.ranch.capacity || 0))
+      .map((f) => ({
+        instanceId: Number(f.instance_id),
+        husbandryType: Number(f.ranch.husbandry_type || 1),
+        room: Math.max(0, Number(f.ranch.capacity || 0) - Number(f.ranch.animal_count || 0)),
+      }));
+    if (pens.length === 0) return 0;
+
+    let ops = 0;
+
+    // 1) 优先把背包里已有的幼崽放进对应窝/棚
+    const bagStock = new Map();
+    for (const it of bag.physical_items || []) {
+      const id = Number(it.id || 0);
+      const count = Number(it.count || 0);
+      if (id <= 0 || count <= 0 || it.is_locked || !cubMap.has(id)) continue;
+      bagStock.set(id, (bagStock.get(id) || 0) + count);
+    }
+
+    for (const pen of pens) {
+      if (pen.room <= 0) continue;
+      const candidates = [...bagStock.entries()]
+        .filter(([, cnt]) => cnt > 0)
+        .map(([itemId, cnt]) => ({ itemId, cnt, cub: cubMap.get(itemId) }))
+        .filter((x) => x.cub && x.cub.husbandryType === pen.husbandryType)
+        .sort((a, b) => b.cub.id - a.cub.id || a.itemId - b.itemId);
+
+      for (const cand of candidates) {
+        if (pen.room <= 0) break;
+        const take = Math.min(pen.room, cand.cnt);
+        if (take <= 0) continue;
+        await this.guard.waitAction();
+        try {
+          await this.client.call(ANIMAL_SVC, 'PlaceAnimal', {
+            items: Array.from({ length: take }, () => ({
+              ranch_inst_id: pen.instanceId,
+              animal_id: cand.cub.id,
+              giant_cub_item_id: cand.cub.giantCubItemId || 0,
+              shine_cub_item_id: cand.cub.shineCubItemId || 0,
+            })),
+          });
+          pen.room -= take;
+          bagStock.set(cand.itemId, cand.cnt - take);
+          ops += take;
+          this.log(`[牧场] 已放养背包幼崽: ${cand.cub.name} x${take}`);
+        } catch (e) {
+          this.log(`[牧场] 放养背包幼崽失败(${cand.cub.name}): ${e.message}`, 'WARN');
+        }
+      }
+    }
+
+    // 2) 仍有空位时，从牧场商店 (shop_id=5) 自动买最高级可买幼崽并自动放养 (auto_add=true)
+    const needBuyPens = pens.filter((p) => p.room > 0);
+    if (needBuyPens.length === 0) return ops;
+
+    // 读取牧场币余额 (item_id=1007)
+    const allBagItems = [...(bag.virtual_items || []), ...(bag.physical_items || [])];
+    const ranchCoinItem = allBagItems.find((it) => Number(it.id) === 1007);
+    let ranchCoins = ranchCoinItem ? Number(ranchCoinItem.count || 0) : Infinity;
+
+    const shopReply = await this.client.call(SHOP_SVC, 'ShopInfo', { shop_id: 5 }).catch((e) => {
+      this.log(`[牧场] 读取幼崽商店失败: ${e.message}`, 'WARN');
+      return null;
+    });
+    const goodsList = shopReply?.goods_list || [];
+    if (goodsList.length === 0) return ops;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const shopCubs = goodsList
+      .map((g) => {
+        const itemId = Number(g.item_id || 0);
+        const animal = [...animalMap.values()].find((a) => a.cubItemId === itemId) || null;
+        if (!animal) return null;
+        const limit = Number(g.limit_count || 0);
+        const bought = Number(g.bought_num || 0);
+        const remaining = limit > 0 ? Math.max(0, limit - bought) : Infinity;
+        const inDiscount =
+          Number(g.discount_start_time || 0) > 0 &&
+          Number(g.discount_start_time) <= nowSec &&
+          nowSec < Number(g.discount_end_time || 0);
+        const unitPrice = Number(inDiscount ? g.discount_price : g.price) || 0;
+        const available = Boolean(g.unlocked) && !g.owned && remaining > 0;
+        return {
+          goodsId: Number(g.id),
+          animal,
+          unitPrice,
+          remaining,
+          available,
+        };
+      })
+      .filter((x) => x && x.available);
+
+    for (const pen of needBuyPens) {
+      if (pen.room <= 0) continue;
+      // 选该窝/棚已解锁且买得起的最高级幼崽
+      const candidates = shopCubs
+        .filter((c) => c.animal.husbandryType === pen.husbandryType && c.remaining > 0)
+        .filter((c) => c.unitPrice <= 0 || ranchCoins >= c.unitPrice)
+        .sort((a, b) => b.animal.id - a.animal.id);
+
+      const chosen = candidates[0];
+      if (!chosen) continue;
+
+      const maxByCoin = chosen.unitPrice > 0 ? Math.floor(ranchCoins / chosen.unitPrice) : pen.room;
+      const buyCount = Math.min(pen.room, chosen.remaining, maxByCoin);
+      if (buyCount <= 0) continue;
+
+      await this.guard.waitAction();
+      try {
+        await this.client.call(SHOP_SVC, 'BuyGoods', {
+          goods_id: chosen.goodsId,
+          num: buyCount,
+          price: chosen.unitPrice,
+          auto_add: true,
+        });
+        pen.room -= buyCount;
+        chosen.remaining -= buyCount;
+        if (Number.isFinite(ranchCoins) && chosen.unitPrice > 0) {
+          ranchCoins = Math.max(0, ranchCoins - chosen.unitPrice * buyCount);
+        }
+        ops += buyCount;
+        this.log(`[牧场] 已自动购买并放养: ${chosen.animal.name}幼崽 x${buyCount}`);
+      } catch (e) {
+        this.log(`[牧场] 购买幼崽失败(${chosen.animal.name}): ${e.message}`, 'WARN');
+      }
+    }
+
+    return ops;
   }
 
   async stealFriendsRanch() {

@@ -32,6 +32,7 @@ export const CONFIG = {
 
     // 牧场 & 宠物
     autoRanch: true,              // 自动牧场（清理污物、收获、触发生产、补牧草、领牧场任务）
+    autoRanchBreed: true,         // 牧场有空位时自动放养背包幼崽，不足时自动商店买幼崽补养
     autoRanchSell: true,          // 自动出售牧场产物
     autoPetCare: true,            // 自动宠物看护（领同气连枝礼包 + 自动喂狗粮）
     autoBuyDogFood: true,         // 背包没狗粮时自动用金币购买

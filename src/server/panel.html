@@ -101,6 +101,7 @@
     <div class="group-title">牧场与宠物</div>
     <div>
       <label class="chk"><input type="checkbox" id="cfgRanch">自动牧场（清理/收获/生产/补草/任务）</label>
+      <label class="chk"><input type="checkbox" id="cfgRanchBreed">自动买幼崽/放养补窝棚</label>
       <label class="chk"><input type="checkbox" id="cfgRanchSell">自动出售牧场产物</label>
       <label class="chk"><input type="checkbox" id="cfgPetCare">自动宠物看护（领礼包/喂狗粮）</label>
       <label class="chk"><input type="checkbox" id="cfgBuyDogFood">缺狗粮时用金币自动购买</label>
@@ -218,6 +219,7 @@
           document.getElementById('cfgEmail').checked = Boolean(f.autoEmail);
           document.getElementById('cfgFreeGifts').checked = Boolean(f.autoFreeGifts);
           document.getElementById('cfgRanch').checked = Boolean(f.autoRanch);
+          document.getElementById('cfgRanchBreed').checked = Boolean(f.autoRanchBreed);
           document.getElementById('cfgRanchSell').checked = Boolean(f.autoRanchSell);
           document.getElementById('cfgPetCare').checked = Boolean(f.autoPetCare);
           document.getElementById('cfgBuyDogFood').checked = Boolean(f.autoBuyDogFood);
@@ -279,6 +281,7 @@
               autoEmail: document.getElementById('cfgEmail').checked,
               autoFreeGifts: document.getElementById('cfgFreeGifts').checked,
               autoRanch: document.getElementById('cfgRanch').checked,
+              autoRanchBreed: document.getElementById('cfgRanchBreed').checked,
               autoRanchSell: document.getElementById('cfgRanchSell').checked,
               autoPetCare: document.getElementById('cfgPetCare').checked,
               autoBuyDogFood: document.getElementById('cfgBuyDogFood').checked,
