@@ -1,0 +1,7 @@
+node_modules/
+.env
+.bot.pid
+.ref-tmp/
+logs/*.log
+qq-farm-bot-li
+data/tsdk/

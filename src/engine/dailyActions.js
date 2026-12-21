@@ -1,0 +1,352 @@
+import { CONFIG } from '../../config.js';
+import { getBagItems } from './farmActions.js';
+import { getFruitName, isFruitItemId } from './plantData.js';
+
+const ITEM_SVC = 'gamepb.itempb.ItemService';
+const TASK_SVC = 'gamepb.taskpb.TaskService';
+const EMAIL_SVC = 'gamepb.emailpb.EmailService';
+const MALL_SVC = 'gamepb.mallpb.MallService';
+const QQVIP_SVC = 'gamepb.qqvippb.QQVipService';
+const SHARE_SVC = 'gamepb.sharepb.ShareService';
+const ILLUSTRATED_SVC = 'gamepb.illustratedpb.IllustratedService';
+
+const FERTILIZER_PACK_IDS = new Set([
+  100003, 100004,
+  80001, 80002, 80003, 80004,
+  80011, 80012, 80013, 80014,
+]);
+const NORMAL_FERT_HOURS = new Map([[80001, 1], [80002, 4], [80003, 8], [80004, 12]]);
+const ORGANIC_FERT_HOURS = new Map([[80011, 1], [80012, 4], [80013, 8], [80014, 12]]);
+const CONTAINER_LIMIT_HOURS = 990;
+
+function todayKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function isLocked(item) {
+  return item?.locked === true || item?.locked === 1 || item?.locked === '1';
+}
+
+export class DailyActions {
+  constructor(client, guard, logFn = (m) => console.log(m)) {
+    this.client = client;
+    this.guard = guard;
+    this.log = logFn;
+    this.doneDates = new Map();
+  }
+
+  isDoneToday(key) {
+    return this.doneDates.get(key) === todayKey();
+  }
+
+  markDoneToday(key) {
+    this.doneDates.set(key, todayKey());
+  }
+
+  async runRoutine() {
+    if (CONFIG.farm.autoSell) {
+      await this.sellAllFruits().catch((e) => this.log(`仓库出售失败: ${e.message}`, 'WARN'));
+    }
+    if (CONFIG.farm.autoOpenFertilizerPacks) {
+      await this.openFertilizerPacks().catch((e) => this.log(`开启化肥礼包失败: ${e.message}`, 'WARN'));
+    }
+    if (CONFIG.farm.autoTask) {
+      await this.claimTasks().catch((e) => this.log(`领取任务失败: ${e.message}`, 'WARN'));
+    }
+    if (CONFIG.farm.autoEmail && !this.isDoneToday('email')) {
+      await this.claimEmails().catch((e) => this.log(`领取邮箱失败: ${e.message}`, 'WARN'));
+    }
+    if (CONFIG.farm.autoFreeGifts) {
+      if (!this.isDoneToday('mall_free')) {
+        await this.claimMallFreeGifts().catch((e) => this.log(`商城免费礼包失败: ${e.message}`, 'WARN'));
+      }
+      if (!this.isDoneToday('qqvip')) {
+        await this.claimQQVipGift().catch((e) => this.log(`QQ会员礼包失败: ${e.message}`, 'WARN'));
+      }
+      if (!this.isDoneToday('monthcard')) {
+        await this.claimMonthCard().catch((e) => this.log(`月卡礼包失败: ${e.message}`, 'WARN'));
+      }
+      if (!this.isDoneToday('share')) {
+        await this.claimDailyShare().catch((e) => this.log(`每日分享礼包失败: ${e.message}`, 'WARN'));
+      }
+    }
+  }
+
+  async sellAllFruits() {
+    const bag = await this.client.call(ITEM_SVC, 'Bag', {});
+    const items = getBagItems(bag);
+    const toSell = [];
+    const names = [];
+
+    for (const it of items) {
+      const id = Number(it.id || 0);
+      const count = Number(it.count || 0);
+      if (id <= 0 || count <= 0 || id === 7001 || isLocked(it)) continue; // 7001=牧草保留
+      if (!isFruitItemId(id)) continue;
+      const payload = { id, count };
+      const uid = Number(it.uid || 0);
+      if (uid > 0) payload.uid = uid;
+      toSell.push(payload);
+      names.push(`${getFruitName(id)}x${count}`);
+    }
+
+    if (toSell.length === 0) return 0;
+
+    let soldCount = 0;
+    for (let i = 0; i < toSell.length; i += 15) {
+      const batch = toSell.slice(i, i + 15);
+      await this.guard.waitAction();
+      try {
+        await this.client.call(ITEM_SVC, 'Sell', { items: batch });
+        soldCount += batch.length;
+      } catch {
+        for (const single of batch) {
+          try {
+            await this.client.call(ITEM_SVC, 'Sell', { items: [single] });
+            soldCount += 1;
+          } catch {
+            // 跳过不可售条目
+          }
+        }
+      }
+    }
+
+    if (soldCount > 0) {
+      this.log(`[仓库] 自动出售果实: ${names.join('、')}`);
+    }
+    return soldCount;
+  }
+
+  async openFertilizerPacks() {
+    const bag = await this.client.call(ITEM_SVC, 'Bag', {});
+    const items = getBagItems(bag);
+
+    let normalHours = 0;
+    let organicHours = 0;
+    const packs = new Map();
+    for (const it of items) {
+      const id = Number(it.id || 0);
+      const count = Number(it.count || 0);
+      if (id === 1011) normalHours = count / 3600;
+      else if (id === 1012) organicHours = count / 3600;
+      else if (count > 0 && !isLocked(it) && FERTILIZER_PACK_IDS.has(id)) {
+        packs.set(id, (packs.get(id) || 0) + count);
+      }
+    }
+
+    if (packs.size === 0) return 0;
+
+    let opened = 0;
+    for (const [id, rawCount] of packs.entries()) {
+      let useCount = rawCount;
+      if (NORMAL_FERT_HOURS.has(id)) {
+        if (normalHours >= CONTAINER_LIMIT_HOURS) continue;
+        useCount = Math.min(rawCount, Math.floor((CONTAINER_LIMIT_HOURS - normalHours) / NORMAL_FERT_HOURS.get(id)));
+      } else if (ORGANIC_FERT_HOURS.has(id)) {
+        if (organicHours >= CONTAINER_LIMIT_HOURS) continue;
+        useCount = Math.min(rawCount, Math.floor((CONTAINER_LIMIT_HOURS - organicHours) / ORGANIC_FERT_HOURS.get(id)));
+      }
+      if (useCount <= 0) continue;
+
+      await this.guard.waitAction();
+      try {
+        await this.client.call(ITEM_SVC, 'BatchUse', {
+          items: [{ id, count: useCount, uid: 0 }],
+        });
+        opened += useCount;
+      } catch {
+        // 容器已满或不可用时跳过
+      }
+    }
+
+    if (opened > 0) {
+      this.log(`[仓库] 自动开启化肥礼包/道具 x${opened}`);
+    }
+    return opened;
+  }
+
+  async claimTasks() {
+    const reply = await this.client.call(TASK_SVC, 'TaskInfo', {});
+    const ti = reply?.task_info;
+    if (!ti) return 0;
+
+    const allTasks = [
+      ...(ti.tasks || []),
+      ...(ti.growth_tasks || []),
+      ...(ti.daily_tasks || []),
+    ];
+    const seen = new Set();
+    let claimed = 0;
+
+    for (const t of allTasks) {
+      const id = Number(t?.id || 0);
+      const total = Number(t?.total_progress || 0);
+      const prog = Number(t?.progress || 0);
+      if (id <= 0 || seen.has(id)) continue;
+      seen.add(id);
+      if (t.is_unlocked && !t.is_claimed && total > 0 && prog >= total) {
+        await this.guard.waitAction();
+        try {
+          await this.client.call(TASK_SVC, 'ClaimTaskReward', {
+            id,
+            do_shared: Number(t.share_multiple || 0) > 1,
+          });
+          claimed += 1;
+          this.log(`[任务] 已领取: ${t.desc || `任务#${id}`}`);
+        } catch {
+          // 跳过失败项
+        }
+      }
+    }
+
+    for (const active of ti.actives || []) {
+      const pointIds = (active.rewards || [])
+        .filter((r) => Number(r.status) === 2)
+        .map((r) => Number(r.point_id))
+        .filter((n) => n > 0);
+      if (pointIds.length === 0) continue;
+      await this.guard.waitAction();
+      try {
+        await this.client.call(TASK_SVC, 'ClaimDailyReward', {
+          type: Number(active.type || 0),
+          point_ids: pointIds,
+        });
+        claimed += pointIds.length;
+        this.log(`[任务] 已领取活跃度奖励 x${pointIds.length}`);
+      } catch {
+        // 跳过
+      }
+    }
+
+    if (!this.isDoneToday('illustrated')) {
+      try {
+        await this.client.call(ILLUSTRATED_SVC, 'ClaimAllRewardsV2', { type: 1 });
+        this.markDoneToday('illustrated');
+      } catch {
+        // 无可领图鉴奖励时静默
+      }
+    }
+
+    return claimed;
+  }
+
+  async claimEmails() {
+    let totalClaimed = 0;
+    for (const boxType of [1, 2]) {
+      try {
+        const list = await this.client.call(EMAIL_SVC, 'GetEmailList', { box_type: boxType });
+        const claimable = (list?.emails || []).filter(
+          (m) => m && m.id && m.has_reward === true && m.claimed !== true
+        );
+        if (claimable.length === 0) continue;
+        await this.guard.waitAction();
+        const ids = claimable.map((m) => String(m.id));
+        try {
+          await this.client.call(EMAIL_SVC, 'BatchClaimEmail', { box_type: boxType, email_ids: ids });
+          totalClaimed += ids.length;
+        } catch {
+          for (const emailId of ids) {
+            try {
+              await this.client.call(EMAIL_SVC, 'ClaimEmail', { box_type: boxType, email_id: emailId });
+              totalClaimed += 1;
+            } catch {}
+          }
+        }
+      } catch {}
+    }
+    this.markDoneToday('email');
+    if (totalClaimed > 0) this.log(`[邮箱] 已一键领取 ${totalClaimed} 封奖励邮件`);
+    return totalClaimed;
+  }
+
+  async claimMallFreeGifts() {
+    const reply = await this.client.call(MALL_SVC, 'GetMallListBySlotType', {
+      slot_type: 1,
+      is_manual_open: false,
+      global_scene_id: 1,
+    });
+    const free = (reply?.goods_list || []).filter(
+      (g) =>
+        g &&
+        g.is_free === true &&
+        g.is_available === true &&
+        !g.ad_only &&
+        !g.share?.share_only &&
+        Number(g.price?.count || 0) === 0 &&
+        Number(g.goods_id || 0) > 0
+    );
+    let bought = 0;
+    for (const g of free) {
+      await this.guard.waitAction();
+      try {
+        await this.client.call(MALL_SVC, 'Purchase', {
+          goods_id: Number(g.goods_id),
+          count: 1,
+        });
+        bought += 1;
+      } catch {}
+    }
+    this.markDoneToday('mall_free');
+    if (bought > 0) this.log(`[福利] 已领取商城免费礼包 x${bought}`);
+    return bought;
+  }
+
+  async claimQQVipGift() {
+    try {
+      const status = await this.client.call(QQVIP_SVC, 'GetQQVipRewardsStatus', {});
+      if (status?.is_qq_vip) {
+        const rewardTypes = (status.reward_statuses || [])
+          .filter(
+            (item) =>
+              item?.is_enable === true &&
+              (Number(item.type) === 1 ? status.can_claim === true : status.rewards_can_claim === true)
+          )
+          .map((item) => Number(item.reward_type))
+          .filter((n) => n > 0);
+        if (rewardTypes.length > 0) {
+          await this.guard.waitAction();
+          await this.client.call(QQVIP_SVC, 'ClaimQQVipRewards', {
+            reward_types: [...new Set(rewardTypes)],
+          });
+          this.log('[福利] 已领取 QQ 会员每日礼包');
+        }
+      }
+    } catch {
+      // 非会员或已领取静默跳过
+    }
+    this.markDoneToday('qqvip');
+  }
+
+  async claimMonthCard() {
+    try {
+      const rep = await this.client.call(MALL_SVC, 'GetMonthCardInfos', {});
+      const claimable = (rep?.infos || []).filter((x) => x && x.can_claim && Number(x.goods_id || 0) > 0);
+      for (const info of claimable) {
+        await this.guard.waitAction();
+        try {
+          await this.client.call(MALL_SVC, 'ClaimMonthCardReward', {
+            goods_id: Number(info.goods_id),
+          });
+          this.log('[福利] 已领取月卡每日奖励');
+        } catch {}
+      }
+    } catch {}
+    this.markDoneToday('monthcard');
+  }
+
+  async claimDailyShare() {
+    try {
+      const check = await this.client.call(SHARE_SVC, 'CheckCanShare', {});
+      if (check?.can_share) {
+        await this.guard.waitAction();
+        await this.client.call(SHARE_SVC, 'ReportShare', { field_1: 1, field_4: 42 });
+        await this.client.call(SHARE_SVC, 'ClaimShareReward', { field_1: true });
+        this.log('[福利] 已领取每日分享礼包');
+      }
+    } catch {
+      // 已领取或不可分享静默跳过
+    }
+    this.markDoneToday('share');
+  }
+}

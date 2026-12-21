@@ -1,0 +1,206 @@
+import { CONFIG } from '../../config.js';
+
+const ANIMAL_SVC = 'gamepb.animalpb.AnimalService';
+const RANCH_SVC = 'gamepb.animalpb.RanchService';
+const HOMESTEAD_SVC = 'gamepb.homesteadpb.HomesteadService';
+const FEED_SVC = 'gamepb.homesteadpb.FeedMachineService';
+const ITEM_SVC = 'gamepb.itempb.ItemService';
+const TASK_SVC = 'gamepb.taskpb.TaskService';
+
+export class RanchActions {
+  constructor(client, guard, logFn = (m) => console.log(m)) {
+    this.client = client;
+    this.guard = guard;
+    this.log = logFn;
+    this.lastRunAt = 0;
+  }
+
+  isUnlocked() {
+    return Array.isArray(this.client.unlockedSceneIds) && this.client.unlockedSceneIds.includes(2);
+  }
+
+  async runRoutine() {
+    if (!CONFIG.farm.autoRanch) return;
+    if (!this.isUnlocked()) return;
+    // 牧场巡查间隔至少 5 分钟
+    if (Date.now() - this.lastRunAt < 5 * 60 * 1000) return;
+    this.lastRunAt = Date.now();
+
+    let entered = false;
+    try {
+      const sceneReply = await this.client.switchScene(2);
+      entered = true;
+
+      let cells = null;
+      if (sceneReply?.big_farm_scene_ext_data?.length) {
+        const SceneData = this.client.tryLookup('gamepb.ranchpb.SceneData');
+        if (SceneData) {
+          cells = SceneData.decode(sceneReply.big_farm_scene_ext_data)?.homestead_cells || null;
+        }
+      }
+      if (!cells) {
+        cells = await this.client.call(HOMESTEAD_SVC, 'AllCells', {});
+      }
+
+      const facilities = cells?.facilities || [];
+      let ops = 0;
+
+      // 1. 清理牧场污物/蚊虫
+      const dirtyRanchIds = facilities
+        .filter((f) => f.ranch && (f.ranch.hazards?.length || 0) > 0)
+        .map((f) => Number(f.instance_id));
+      if (dirtyRanchIds.length > 0) {
+        await this.guard.waitAction();
+        await this.client
+          .call(RANCH_SVC, 'CleanAllRanch', {
+            host_gid: this.client.gid || 0,
+            ranch_inst_ids: dirtyRanchIds,
+          })
+          .catch(() => {});
+        ops += dirtyRanchIds.length;
+        this.log(`[牧场] 已清理 ${dirtyRanchIds.length} 个栏舍污物`);
+      }
+
+      // 2. 一键收获成熟动物和货架产物
+      const hasHarvestable = facilities.some(
+        (f) =>
+          f.ranch &&
+          ((f.ranch.animals || []).some((a) => a.can_harvest) ||
+            (f.ranch.shelves || []).some((s) => s.can_collect))
+      );
+      if (hasHarvestable) {
+        await this.guard.waitAction();
+        await this.client.call(ANIMAL_SVC, 'HarvestRanch', { op: 1 }).catch(() => {});
+        ops += 1;
+        this.log('[牧场] 已执行一键收获');
+      }
+
+      // 3. 触发可生产动物生产
+      const hasProducible = facilities.some(
+        (f) => f.ranch && (f.ranch.animals || []).some((a) => a.can_deliver)
+      );
+      if (hasProducible) {
+        await this.guard.waitAction();
+        await this.client
+          .call(ANIMAL_SVC, 'TriggerProduce', {
+            host_gid: this.client.gid || 0,
+            targets: [],
+          })
+          .catch(() => {});
+        ops += 1;
+        this.log('[牧场] 已触发动物生产');
+      }
+
+      // 4. 自动往牧草机补充牧草 (item_id=7001) & 出售牧场产物
+      const bag = await this.client
+        .call(
+          ITEM_SVC,
+          'GetBag',
+          { global_scene_id: 2 },
+          10000,
+          {
+            reqType: 'gamepb.ranchpb.GetBagRequest',
+            respType: 'gamepb.ranchpb.GetBagReply',
+          }
+        )
+        .catch(() => null);
+
+      if (bag) {
+        const physicalItems = bag.physical_items || [];
+        const grassItem = physicalItems.find((it) => Number(it.id) === 7001 && !it.is_locked);
+        let grassAvail = Number(grassItem?.count || 0);
+
+        if (grassAvail > 0) {
+          for (const f of facilities) {
+            if (f.module_type !== 8 || f.state !== 1 || !f.feed_machine) continue;
+            const room = Math.max(0, Number(f.capacity || 0) - Number(f.feed_machine.feed_count || 0));
+            const toAdd = Math.min(room, grassAvail);
+            if (toAdd <= 0) continue;
+            await this.guard.waitAction();
+            await this.client
+              .call(FEED_SVC, 'AddFeed', {
+                instance_id: Number(f.instance_id),
+                add_count: toAdd,
+                use_gold: false,
+              })
+              .catch(() => {});
+            grassAvail -= toAdd;
+            ops += 1;
+            this.log(`[牧场] 已向牧草机补充牧草 x${toAdd}`);
+          }
+        }
+
+        if (CONFIG.farm.autoRanchSell) {
+          const toSell = physicalItems
+            .filter(
+              (it) =>
+                !it.is_locked &&
+                Number(it.count || 0) > 0 &&
+                it.item_detail?.ranch_product &&
+                (it.show?.sells?.length || 0) > 0
+            )
+            .map((it) => ({
+              id: Number(it.id),
+              uid: Number(it.uid || 0),
+              count: Number(it.count),
+            }));
+
+          if (toSell.length > 0) {
+            await this.guard.waitAction();
+            await this.client
+              .call(
+                ITEM_SVC,
+                'Sell',
+                { items: toSell },
+                10000,
+                {
+                  reqType: 'gamepb.ranchpb.SellRequest',
+                  respType: 'gamepb.ranchpb.SellReply',
+                }
+              )
+              .catch(() => {});
+            ops += toSell.length;
+            this.log(`[牧场] 已自动出售 ${toSell.length} 组牧场产物`);
+          }
+        }
+      }
+
+      // 5. 领取牧场任务奖励
+      const taskReply = await this.client.call(TASK_SVC, 'TaskInfo', { global_scene_id: 2 }).catch(() => null);
+      const ranchTasks = [
+        ...(taskReply?.task_info?.tasks || []),
+        ...(taskReply?.task_info?.daily_tasks || []),
+        ...(taskReply?.task_info?.growth_tasks || []),
+      ];
+      const seen = new Set();
+      for (const t of ranchTasks) {
+        const id = Number(t?.id || 0);
+        const total = Number(t?.total_progress || 0);
+        const prog = Number(t?.progress || 0);
+        if (id <= 0 || seen.has(id)) continue;
+        seen.add(id);
+        if (t.is_unlocked && !t.is_claimed && total > 0 && prog >= total) {
+          await this.guard.waitAction();
+          await this.client
+            .call(TASK_SVC, 'ClaimTaskReward', { id, do_shared: Number(t.share_multiple || 0) > 1 })
+            .catch(() => {});
+          ops += 1;
+          this.log(`[牧场] 已领取牧场任务: ${t.desc || `#${id}`}`);
+        }
+      }
+
+      if (ops > 0) {
+        this.log(`[牧场] 本轮牧场巡查完成，共执行 ${ops} 次操作`);
+      }
+    } catch (e) {
+      this.log(`[牧场] 巡查异常: ${e.message}`, 'WARN');
+    } finally {
+      if (entered && this.client.isConnected()) {
+        // 务必切回农场主场景 (1)
+        await this.client.switchScene(1).catch((e) => {
+          this.log(`[牧场] 切回农场场景失败: ${e.message}`, 'WARN');
+        });
+      }
+    }
+  }
+}

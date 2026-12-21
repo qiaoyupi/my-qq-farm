@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QQ 农场控制台</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --border: #334155; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 16px; max-width: 820px; margin-inline: auto; }
+    h1 { font-size: 20px; margin: 0 0 12px; display: flex; justify-content: space-between; align-items: center; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+    .card h2 { font-size: 15px; margin: 0 0 12px; color: var(--accent); }
+    .group-title { font-size: 12px; color: var(--muted); margin: 10px 0 6px; font-weight: 600; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 10px; margin-bottom: 12px; }
+    .stat { background: #0f172a; padding: 10px; border-radius: 8px; border: 1px solid var(--border); }
+    .stat .label { font-size: 12px; color: var(--muted); }
+    .stat .val { font-size: 15px; font-weight: 600; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    input[type="text"], input[type="password"], input[type="number"] {
+      background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; font-size: 14px; flex: 1; min-width: 120px;
+    }
+    button { background: var(--accent); color: #0f172a; border: none; border-radius: 8px; padding: 9px 14px; font-size: 14px; font-weight: 600; cursor: pointer; }
+    button.secondary { background: #334155; color: var(--text); }
+    label.chk { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; margin-right: 14px; margin-bottom: 8px; cursor: pointer; }
+    .badge { padding: 3px 8px; border-radius: 99px; font-size: 12px; font-weight: 600; }
+    .badge.ok { background: rgba(34,197,94,.2); color: var(--ok); }
+    .badge.warn { background: rgba(245,158,11,.2); color: var(--warn); }
+    .badge.err { background: rgba(239,68,68,.2); color: var(--err); }
+    #logs { background: #020617; border: 1px solid var(--border); border-radius: 8px; padding: 10px; height: 260px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.5; white-space: pre-wrap; color: #cbd5e1; }
+    #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #334155; color: #fff; padding: 8px 16px; border-radius: 8px; font-size: 13px; display: none; }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>QQ 农场控制台</span>
+    <span id="stateBadge" class="badge warn">未连接</span>
+  </h1>
+
+  <div class="card" id="authCard" style="display:none;">
+    <div class="row">
+      <input id="tokenInput" type="password" placeholder="输入访问 Token (HOT_RELOAD_TOKEN)" />
+      <button onclick="saveTokenAndLoad()">连接 / 刷新</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>账号与运行状态</h2>
+    <div class="grid">
+      <div class="stat"><div class="label">玩家</div><div class="val" id="stUser">-</div></div>
+      <div class="stat"><div class="label">金币</div><div class="val" id="stGold">-</div></div>
+      <div class="stat"><div class="label">WebSocket</div><div class="val" id="stWs">-</div></div>
+      <div class="stat"><div class="label">土地数量</div><div class="val" id="stLands">-</div></div>
+      <div class="stat"><div class="label">下次唤醒</div><div class="val" id="stWake">-</div></div>
+      <div class="stat"><div class="label">连续错误</div><div class="val" id="stErr">0</div></div>
+    </div>
+    <div class="row">
+      <button onclick="doAction('tick_now')">立即巡检一次</button>
+      <button id="pauseBtn" class="secondary" onclick="togglePause()">暂停挂机</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>更新登录 Code（免重启热更新）</h2>
+    <div class="row">
+      <input id="codeInput" type="text" placeholder="粘贴手机抓到的 code" />
+      <button onclick="submitCode()">提交并重连</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>自动化功能开关与风控设置</h2>
+
+    <div class="group-title">核心种收</div>
+    <div>
+      <label class="chk"><input type="checkbox" id="cfgHarvest">自动收获</label>
+      <label class="chk"><input type="checkbox" id="cfgClear">自动铲除</label>
+      <label class="chk"><input type="checkbox" id="cfgPlant">自动种植</label>
+      <label class="chk"><input type="checkbox" id="cfgBuySeed">自动买种</label>
+      <label class="chk"><input type="checkbox" id="cfgFertilize">自动施肥</label>
+      <label class="chk"><input type="checkbox" id="cfgCare">自动浇水/除草/除虫</label>
+      <label class="chk"><input type="checkbox" id="cfgUnlockUpgrade">自动解锁/升级土地</label>
+    </div>
+
+    <div class="group-title">仓库与日常福利</div>
+    <div>
+      <label class="chk"><input type="checkbox" id="cfgSell">自动卖果实</label>
+      <label class="chk"><input type="checkbox" id="cfgFertPacks">自动开化肥礼包</label>
+      <label class="chk"><input type="checkbox" id="cfgTask">自动领任务/活跃/图鉴</label>
+      <label class="chk"><input type="checkbox" id="cfgEmail">自动领邮箱</label>
+      <label class="chk"><input type="checkbox" id="cfgFreeGifts">自动领免费礼包/会员/月卡/分享</label>
+    </div>
+
+    <div class="group-title">牧场与宠物</div>
+    <div>
+      <label class="chk"><input type="checkbox" id="cfgRanch">自动牧场（清理/收获/生产/补草/任务）</label>
+      <label class="chk"><input type="checkbox" id="cfgRanchSell">自动出售牧场产物</label>
+      <label class="chk"><input type="checkbox" id="cfgPetCare">自动宠物看护（领礼包/喂狗粮）</label>
+      <label class="chk"><input type="checkbox" id="cfgBuyDogFood">缺狗粮时用金币自动购买</label>
+    </div>
+
+    <div class="group-title">好友互动（默认关闭保安全）</div>
+    <div style="margin-bottom: 10px;">
+      <label class="chk"><input type="checkbox" id="cfgAcceptFriends">自动同意好友申请</label>
+      <label class="chk"><input type="checkbox" id="cfgHelpFriends">帮好友浇水/除草/除虫</label>
+      <label class="chk"><input type="checkbox" id="cfgStealFriends">偷好友成熟作物</label>
+    </div>
+
+    <div class="row" style="margin-bottom: 12px;">
+      <label style="font-size:13px;color:var(--muted);">指定种子ID (0=自动)</label>
+      <input id="cfgSeedId" type="number" style="max-width:110px;" />
+      <label style="font-size:13px;color:var(--muted);">夜间休眠(时)</label>
+      <input id="cfgSleepStart" type="number" min="0" max="23" style="max-width:70px;" />
+      <span>~</span>
+      <input id="cfgSleepEnd" type="number" min="0" max="23" style="max-width:70px;" />
+    </div>
+    <button class="secondary" onclick="saveConfig()">保存配置（即时生效）</button>
+  </div>
+
+  <div class="card">
+    <h2>最近日志 (自动每 5 秒刷新)</h2>
+    <div id="logs">等待加载...</div>
+  </div>
+
+  <div id="toast"></div>
+
+  <script>
+    let currentPaused = false;
+    const tokenEl = document.getElementById('tokenInput');
+    tokenEl.value = localStorage.getItem('farm_panel_token') || '';
+
+    function toast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      setTimeout(() => (el.style.display = 'none'), 2500);
+    }
+
+    async function api(path, opts = {}) {
+      const token = tokenEl.value.trim();
+      const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+      if (token) headers['x-token'] = token;
+      const res = await fetch(path, { ...opts, headers });
+      if (res.status === 401) {
+        document.getElementById('authCard').style.display = 'block';
+        throw new Error('Token 错误或未填写');
+      }
+      return res.json();
+    }
+
+    function saveTokenAndLoad() {
+      localStorage.setItem('farm_panel_token', tokenEl.value.trim());
+      loadStatus(true);
+    }
+
+    async function loadStatus(syncForm = false) {
+      try {
+        const d = await api('/api/status');
+        currentPaused = d.paused;
+
+        const badge = document.getElementById('stateBadge');
+        badge.textContent = d.state;
+        badge.className = 'badge ' + (d.circuitOpen ? 'err' : d.state === 'WORKING' || d.state === 'SLEEPING' ? 'ok' : 'warn');
+
+        const u = d.userInfo;
+        document.getElementById('stUser').textContent = u ? `${u.name || '未知'} Lv.${u.level || 0}` : '-';
+        document.getElementById('stGold').textContent = u ? String(u.gold ?? '-') : '-';
+        document.getElementById('stWs').textContent = d.connected ? '已连接' : '未连接';
+        document.getElementById('stLands').textContent = d.lastLandCount || '-';
+        document.getElementById('stErr').textContent = d.consecErrors;
+        document.getElementById('stWake').textContent = d.nextWakeAt ? new Date(d.nextWakeAt).toLocaleTimeString() : '-';
+
+        const pBtn = document.getElementById('pauseBtn');
+        pBtn.textContent = d.paused ? '恢复挂机' : '暂停挂机';
+        pBtn.className = d.paused ? '' : 'secondary';
+
+        const logsEl = document.getElementById('logs');
+        logsEl.textContent = (d.logs || []).join('\n') || '暂无日志';
+        logsEl.scrollTop = logsEl.scrollHeight;
+
+        if (syncForm && d.config) {
+          const f = d.config.farm;
+          document.getElementById('cfgHarvest').checked = Boolean(f.autoHarvest);
+          document.getElementById('cfgClear').checked = Boolean(f.autoClear);
+          document.getElementById('cfgPlant').checked = Boolean(f.autoPlant);
+          document.getElementById('cfgBuySeed').checked = Boolean(f.autoBuySeed);
+          document.getElementById('cfgFertilize').checked = Boolean(f.autoFertilize);
+          document.getElementById('cfgCare').checked = Boolean(f.autoCare);
+          document.getElementById('cfgUnlockUpgrade').checked = Boolean(f.autoUnlockUpgradeLand);
+          document.getElementById('cfgSell').checked = Boolean(f.autoSell);
+          document.getElementById('cfgFertPacks').checked = Boolean(f.autoOpenFertilizerPacks);
+          document.getElementById('cfgTask').checked = Boolean(f.autoTask);
+          document.getElementById('cfgEmail').checked = Boolean(f.autoEmail);
+          document.getElementById('cfgFreeGifts').checked = Boolean(f.autoFreeGifts);
+          document.getElementById('cfgRanch').checked = Boolean(f.autoRanch);
+          document.getElementById('cfgRanchSell').checked = Boolean(f.autoRanchSell);
+          document.getElementById('cfgPetCare').checked = Boolean(f.autoPetCare);
+          document.getElementById('cfgBuyDogFood').checked = Boolean(f.autoBuyDogFood);
+          document.getElementById('cfgAcceptFriends').checked = Boolean(f.autoAcceptFriends);
+          document.getElementById('cfgHelpFriends').checked = Boolean(f.helpFriends);
+          document.getElementById('cfgStealFriends').checked = Boolean(f.stealFriends);
+          document.getElementById('cfgSeedId').value = Number(f.defaultSeedId || 0);
+          document.getElementById('cfgSleepStart').value = d.config.risk.sleepStartHour;
+          document.getElementById('cfgSleepEnd').value = d.config.risk.sleepEndHour;
+        }
+      } catch (e) {
+        if (syncForm) toast(e.message);
+      }
+    }
+
+    async function submitCode() {
+      const code = document.getElementById('codeInput').value.trim();
+      if (!code) return toast('请先粘贴 code');
+      try {
+        await api('/update-code', { method: 'POST', body: JSON.stringify({ code }) });
+        document.getElementById('codeInput').value = '';
+        toast('Code 已更新，正在重连');
+        setTimeout(() => loadStatus(false), 800);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function doAction(action) {
+      try {
+        await api('/api/action', { method: 'POST', body: JSON.stringify({ action }) });
+        toast('指令已发送');
+        setTimeout(() => loadStatus(false), 500);
+      } catch (e) { toast(e.message); }
+    }
+
+    function togglePause() {
+      doAction(currentPaused ? 'resume' : 'pause');
+    }
+
+    async function saveConfig() {
+      try {
+        await api('/api/config', {
+          method: 'POST',
+          body: JSON.stringify({
+            farm: {
+              autoHarvest: document.getElementById('cfgHarvest').checked,
+              autoClear: document.getElementById('cfgClear').checked,
+              autoPlant: document.getElementById('cfgPlant').checked,
+              autoBuySeed: document.getElementById('cfgBuySeed').checked,
+              autoFertilize: document.getElementById('cfgFertilize').checked,
+              autoCare: document.getElementById('cfgCare').checked,
+              autoUnlockUpgradeLand: document.getElementById('cfgUnlockUpgrade').checked,
+              autoSell: document.getElementById('cfgSell').checked,
+              autoOpenFertilizerPacks: document.getElementById('cfgFertPacks').checked,
+              autoTask: document.getElementById('cfgTask').checked,
+              autoEmail: document.getElementById('cfgEmail').checked,
+              autoFreeGifts: document.getElementById('cfgFreeGifts').checked,
+              autoRanch: document.getElementById('cfgRanch').checked,
+              autoRanchSell: document.getElementById('cfgRanchSell').checked,
+              autoPetCare: document.getElementById('cfgPetCare').checked,
+              autoBuyDogFood: document.getElementById('cfgBuyDogFood').checked,
+              autoAcceptFriends: document.getElementById('cfgAcceptFriends').checked,
+              helpFriends: document.getElementById('cfgHelpFriends').checked,
+              stealFriends: document.getElementById('cfgStealFriends').checked,
+              defaultSeedId: Number(document.getElementById('cfgSeedId').value) || 0,
+            },
+            risk: {
+              sleepStartHour: Number(document.getElementById('cfgSleepStart').value),
+              sleepEndHour: Number(document.getElementById('cfgSleepEnd').value),
+            },
+          }),
+        });
+        toast('配置已保存并即时生效');
+      } catch (e) { toast(e.message); }
+    }
+
+    loadStatus(true);
+    setInterval(() => loadStatus(false), 5000);
+  </script>
+</body>
+</html>
