@@ -11,6 +11,10 @@
     h1 { font-size: 20px; margin: 0 0 12px; display: flex; justify-content: space-between; align-items: center; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 14px; }
     .card h2 { font-size: 15px; margin: 0 0 12px; color: var(--accent); }
+    details.card > summary { list-style: none; cursor: pointer; display: flex; justify-content: space-between; align-items: center; font-size: 15px; font-weight: 700; color: var(--accent); user-select: none; }
+    details.card > summary::-webkit-details-marker { display: none; }
+    details.card > summary .toggle-hint { font-size: 12px; font-weight: 500; color: var(--muted); }
+    details.card[open] > summary { margin-bottom: 12px; }
     .group-title { font-size: 12px; color: var(--muted); margin: 10px 0 6px; font-weight: 600; }
     .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 10px; margin-bottom: 12px; }
@@ -68,8 +72,11 @@
     </div>
   </div>
 
-  <div class="card">
-    <h2>自动化功能开关与风控设置</h2>
+  <details class="card" id="cfgDetails" open>
+    <summary>
+      <span>自动化功能开关与风控设置</span>
+      <span class="toggle-hint" id="cfgToggleHint">收起 ▲</span>
+    </summary>
 
     <div class="group-title">核心种收</div>
     <div>
@@ -97,25 +104,29 @@
       <label class="chk"><input type="checkbox" id="cfgRanchSell">自动出售牧场产物</label>
       <label class="chk"><input type="checkbox" id="cfgPetCare">自动宠物看护（领礼包/喂狗粮）</label>
       <label class="chk"><input type="checkbox" id="cfgBuyDogFood">缺狗粮时用金币自动购买</label>
+      <label class="chk"><input type="checkbox" id="cfgPetTravel">自动宠物旅行 + 川蜀纪行</label>
+      <label class="chk"><input type="checkbox" id="cfgTravelGuardSwap">出游自动换岗看护</label>
+      <label class="chk"><input type="checkbox" id="cfgTravelBuyFoodGold">缺行囊食物用金币买 1 份</label>
     </div>
 
-    <div class="group-title">好友互动（默认关闭保安全）</div>
+    <div class="group-title">好友互动</div>
     <div style="margin-bottom: 10px;">
       <label class="chk"><input type="checkbox" id="cfgAcceptFriends">自动同意好友申请</label>
       <label class="chk"><input type="checkbox" id="cfgHelpFriends">帮好友浇水/除草/除虫</label>
       <label class="chk"><input type="checkbox" id="cfgStealFriends">偷好友成熟作物</label>
+      <label class="chk"><input type="checkbox" id="cfgStealFriendRanch">偷好友牧场产物</label>
     </div>
 
     <div class="row" style="margin-bottom: 12px;">
       <label style="font-size:13px;color:var(--muted);">指定种子ID (0=自动)</label>
       <input id="cfgSeedId" type="number" style="max-width:110px;" />
-      <label style="font-size:13px;color:var(--muted);">夜间休眠(时)</label>
+      <label style="font-size:13px;color:var(--muted);">夜间低频时段(时)</label>
       <input id="cfgSleepStart" type="number" min="0" max="23" style="max-width:70px;" />
       <span>~</span>
       <input id="cfgSleepEnd" type="number" min="0" max="23" style="max-width:70px;" />
     </div>
     <button class="secondary" onclick="saveConfig()">保存配置（即时生效）</button>
-  </div>
+  </details>
 
   <div class="card">
     <h2>最近日志 (自动每 5 秒刷新)</h2>
@@ -128,6 +139,20 @@
     let currentPaused = false;
     const tokenEl = document.getElementById('tokenInput');
     tokenEl.value = localStorage.getItem('farm_panel_token') || '';
+
+    const cfgDetailsEl = document.getElementById('cfgDetails');
+    const cfgToggleHintEl = document.getElementById('cfgToggleHint');
+    function syncCfgToggleHint() {
+      cfgToggleHintEl.textContent = cfgDetailsEl.open ? '收起 ▲' : '展开 ▼';
+    }
+    if (localStorage.getItem('farm_panel_cfg_collapsed') === '1') {
+      cfgDetailsEl.open = false;
+    }
+    syncCfgToggleHint();
+    cfgDetailsEl.addEventListener('toggle', () => {
+      localStorage.setItem('farm_panel_cfg_collapsed', cfgDetailsEl.open ? '0' : '1');
+      syncCfgToggleHint();
+    });
 
     function toast(msg) {
       const el = document.getElementById('toast');
@@ -196,9 +221,13 @@
           document.getElementById('cfgRanchSell').checked = Boolean(f.autoRanchSell);
           document.getElementById('cfgPetCare').checked = Boolean(f.autoPetCare);
           document.getElementById('cfgBuyDogFood').checked = Boolean(f.autoBuyDogFood);
+          document.getElementById('cfgPetTravel').checked = Boolean(f.autoPetTravel);
+          document.getElementById('cfgTravelGuardSwap').checked = Boolean(f.travelGuardSwap);
+          document.getElementById('cfgTravelBuyFoodGold').checked = Boolean(f.travelBuyFoodGold);
           document.getElementById('cfgAcceptFriends').checked = Boolean(f.autoAcceptFriends);
           document.getElementById('cfgHelpFriends').checked = Boolean(f.helpFriends);
           document.getElementById('cfgStealFriends').checked = Boolean(f.stealFriends);
+          document.getElementById('cfgStealFriendRanch').checked = Boolean(f.stealFriendRanch);
           document.getElementById('cfgSeedId').value = Number(f.defaultSeedId || 0);
           document.getElementById('cfgSleepStart').value = d.config.risk.sleepStartHour;
           document.getElementById('cfgSleepEnd').value = d.config.risk.sleepEndHour;
@@ -253,9 +282,13 @@
               autoRanchSell: document.getElementById('cfgRanchSell').checked,
               autoPetCare: document.getElementById('cfgPetCare').checked,
               autoBuyDogFood: document.getElementById('cfgBuyDogFood').checked,
+              autoPetTravel: document.getElementById('cfgPetTravel').checked,
+              travelGuardSwap: document.getElementById('cfgTravelGuardSwap').checked,
+              travelBuyFoodGold: document.getElementById('cfgTravelBuyFoodGold').checked,
               autoAcceptFriends: document.getElementById('cfgAcceptFriends').checked,
               helpFriends: document.getElementById('cfgHelpFriends').checked,
               stealFriends: document.getElementById('cfgStealFriends').checked,
+              stealFriendRanch: document.getElementById('cfgStealFriendRanch').checked,
               defaultSeedId: Number(document.getElementById('cfgSeedId').value) || 0,
             },
             risk: {

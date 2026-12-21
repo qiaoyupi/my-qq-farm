@@ -16,21 +16,34 @@ export class RiskGuard {
   }
 
   async waitAction() {
-    let delay = Math.round(
-      this.gaussianRandom() * this.cfg.actionStdDevMs + this.cfg.actionMeanMs
-    );
-    if (delay < this.cfg.actionMinMs) delay = this.cfg.actionMinMs;
-
-    const elapsed = Date.now() - this.lastActionAt;
-    if (elapsed < this.cfg.actionMinMs) {
-      delay += this.cfg.actionMinMs - elapsed;
-    }
+    const minMs = Number(this.cfg.actionMinMs ?? 3000);
+    const maxMs = Number(this.cfg.actionMaxMs ?? 5000);
+    const span = Math.max(0, maxMs - minMs);
+    const delay = minMs + Math.floor(Math.random() * (span + 1));
 
     await new Promise((r) => setTimeout(r, delay));
     this.lastActionAt = Date.now();
   }
 
-  getWakeupDelayMs() {
+  isNightWindow(now = new Date()) {
+    const h = now.getHours();
+    const { sleepStartHour, sleepEndHour } = this.cfg;
+    if (sleepStartHour === sleepEndHour) return false;
+    return sleepStartHour < sleepEndHour
+      ? h >= sleepStartHour && h < sleepEndHour
+      : h >= sleepStartHour || h < sleepEndHour;
+  }
+
+  getNightDelayMs() {
+    const minSec = Number(this.cfg.nightDelayMinSec ?? 300);
+    const maxSec = Number(this.cfg.nightDelayMaxSec ?? 600);
+    const span = Math.max(0, maxSec - minSec);
+    const sec = minSec + Math.floor(Math.random() * (span + 1));
+    return sec * 1000;
+  }
+
+  getWakeupDelayMs(now = new Date()) {
+    if (this.isNightWindow(now)) return this.getNightDelayMs();
     const { wakeupMinDelaySec, wakeupMaxDelaySec } = this.cfg;
     const sec =
       wakeupMinDelaySec +
@@ -38,19 +51,24 @@ export class RiskGuard {
     return sec * 1000;
   }
 
-  getSleepWindowRemainingMs(now = new Date()) {
-    const h = now.getHours();
-    const { sleepStartHour, sleepEndHour } = this.cfg;
-    const inWindow =
-      sleepStartHour < sleepEndHour
-        ? h >= sleepStartHour && h < sleepEndHour
-        : h >= sleepStartHour || h < sleepEndHour;
+  getRiskyDelayMs(now = new Date()) {
+    return this.isNightWindow(now) ? this.getNightDelayMs() : 0;
+  }
 
-    if (!inWindow) return 0;
+  formatDelay(ms) {
+    const totalSec = Math.max(1, Math.round(ms / 1000));
+    const min = Math.floor(totalSec / 60);
+    const sec = totalSec % 60;
+    return min > 0 ? `${min} 分 ${sec} 秒` : `${sec} 秒`;
+  }
+
+  getSleepWindowRemainingMs(now = new Date()) {
+    if (!this.cfg.enableNightSleep) return 0;
+    if (!this.isNightWindow(now)) return 0;
 
     const wake = new Date(now);
     wake.setHours(
-      sleepEndHour,
+      this.cfg.sleepEndHour,
       Math.floor(Math.random() * 45),
       Math.floor(Math.random() * 60),
       0

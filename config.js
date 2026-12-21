@@ -21,7 +21,7 @@ export const CONFIG = {
     autoBuySeed: true,            // 背包没种子时自动从商店买种
     autoFertilize: true,
     autoCare: true,               // 浇水 + 新版合并除草除虫
-    autoUnlockUpgradeLand: false, // 自动解锁/升级土地（默认关闭，防花光金币）
+    autoUnlockUpgradeLand: true,  // 自动解锁/升级土地
 
     // 仓库与日常福利
     autoSell: true,               // 自动出售背包果实（自动跳过牧草 7001 和锁定物品）
@@ -34,26 +34,33 @@ export const CONFIG = {
     autoRanch: true,              // 自动牧场（清理污物、收获、触发生产、补牧草、领牧场任务）
     autoRanchSell: true,          // 自动出售牧场产物
     autoPetCare: true,            // 自动宠物看护（领同气连枝礼包 + 自动喂狗粮）
-    autoBuyDogFood: false,        // 背包没狗粮时自动用金币购买（默认关闭）
+    autoBuyDogFood: true,         // 背包没狗粮时自动用金币购买
     petTargetDays: 3,             // 宠物看护低于该天数时自动补狗粮
+    autoPetTravel: true,          // 自动宠物旅行 + 川蜀纪行（领信/结算/战令/明信片/自动出游）
+    travelGuardSwap: true,        // 出游时允许临时收回守护犬，出发后自动派另一只接替看护
+    travelBuyFoodGold: true,      // 行囊食物缺货时允许用金币自动购买 1 份（绝不花点券/钻石）
 
-    // 好友互动（默认关闭保安全，可在控制台面板随时开启）
-    autoAcceptFriends: false,     // 自动同意好友申请
-    helpFriends: false,           // 帮好友浇水/除草/除虫
-    stealFriends: false,          // 偷好友成熟作物
+    // 好友互动（默认开启：按摘要过滤，单次操作约 1.6 秒拟人间隔；夜间由调度器按类隔离 2~5 分钟）
+    autoAcceptFriends: true,      // 自动同意好友申请
+    helpFriends: true,            // 帮好友浇水/除草/除虫
+    stealFriends: true,           // 偷好友成熟作物
+    stealFriendRanch: true,       // 偷好友牧场产物
+    knownFriendGids: [],          // 可选：手动补充已知 QQ 好友 GID（也会自动从最近访客记录收录到 data/known-friends.json）
 
     defaultSeedId: 0,             // 0 = 自动选当前等级可买的最高级种子；填具体 ID 则固定种该种子
     fertilizerId: 1011,           // 1011=普通化肥, 1012=有机化肥
   },
 
   risk: {
-    sleepStartHour: 1,       // 凌晨 1:00 进入夜间休眠（保持心跳不断连，停止操作）
-    sleepEndHour: 7,         // 早上 7:00~7:45 随机唤醒
-    actionMeanMs: 1600,      // 单次操作均值延迟 1.6 秒
-    actionStdDevMs: 450,     // 标准差 450ms（正态分布）
-    actionMinMs: 800,        // 物理最低间隔 800ms
-    wakeupMinDelaySec: 20,   // 成熟后最少等 20 秒再收
-    wakeupMaxDelaySec: 180,  // 成熟后最多等 3 分钟再收
+    enableNightSleep: false, // 关闭夜间休眠；夜间改为按操作类别隔离低频运行
+    sleepStartHour: 1,       // 夜间低频时段开始（凌晨 1:00）
+    sleepEndHour: 7,         // 夜间低频时段结束（早上 7:00）
+    actionMinMs: 3000,       // 单次操作最小间隔 3 秒
+    actionMaxMs: 5000,       // 单次操作最大间隔 5 秒（3~5 秒随机）
+    wakeupMinDelaySec: 20,   // 白天成熟后最少等 20 秒再收
+    wakeupMaxDelaySec: 180,  // 白天成熟后最多等 3 分钟再收
+    nightDelayMinSec: 120,   // 夜间时段（1:00~7:00）不同类别操作之间的最小间隔 2 分钟
+    nightDelayMaxSec: 300,   // 夜间时段（1:00~7:00）不同类别操作之间的最大间隔 5 分钟
     maxConsecErrors: 3,      // 连续报错 3 次触发熔断
   },
 

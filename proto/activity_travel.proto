@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package gamepb.activitypb;
+
+import "corepb.proto";
+
+// 精简版活动协议：仅包含「川蜀纪行」战令（成长基金）所需字段。
+
+message ActivityContent {
+    int64 activity_id = 1;
+    int64 group_id = 2;
+    int64 type = 3;
+    string name = 4;
+    bytes extra = 5;
+    int64 begin_time = 6;
+    int64 end_time = 7;
+    int64 sort_order = 8;
+}
+
+message GrowthFundConditionView {
+    string type = 1;
+    int64 current_value = 2;
+    int64 target_value = 3;
+    bool reached = 4;
+}
+
+message GrowthFundTierView {
+    int32 tier_id = 1;
+    repeated GrowthFundConditionView conditions = 2;
+    repeated corepb.Item reward = 3;
+    int32 state = 4; // 1=未达成, 2=可领, 3=已领
+}
+
+message ActivityBodyGrowthFund {
+    bool unlocked = 1;
+    repeated corepb.Item unlock_cost = 2;
+    repeated GrowthFundTierView tiers = 3;
+}
+
+message ClaimGrowthFundRsp {
+    repeated int32 claimed_tier_ids = 1;
+    repeated corepb.Item awards = 2;
+}
+
+message ActivityData {
+    ActivityContent activity = 1;
+    repeated ActivityData children = 2;
+    ActivityBodyGrowthFund growth_fund = 122;
+}
+
+message ActivityListRequest {
+    int32 game_scene_id = 1;
+}
+
+message ActivityListReply {
+    repeated ActivityData activities = 1;
+}
+
+message ActivityOperateReply {
+    int64 activity_id = 1;
+    int64 operate_type = 2;
+    ActivityData data = 3;
+    repeated corepb.Item rewards = 104;
+    ClaimGrowthFundRsp growth_fund_claim = 176;
+}

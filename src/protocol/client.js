@@ -272,8 +272,13 @@ export class FarmClient {
 
     const currentSeq = this.seq++;
     const GateMessage = this.root.lookupType('gatepb.Message');
-    const ReqType = this.lookupMessageType(serviceName, methodName, 'Request', typeOpts.reqType || '');
-    let bodyBytes = Buffer.from(ReqType.encode(ReqType.create(payloadObj)).finish());
+    let bodyBytes;
+    if (typeOpts.rawBody) {
+      bodyBytes = Buffer.from(typeOpts.rawBody);
+    } else {
+      const ReqType = this.lookupMessageType(serviceName, methodName, 'Request', typeOpts.reqType || '');
+      bodyBytes = Buffer.from(ReqType.encode(ReqType.create(payloadObj)).finish());
+    }
 
     if (bodyBytes.length > 0) {
       await this.ensureTsdk();
@@ -307,6 +312,7 @@ export class FarmClient {
         serviceName,
         methodName,
         respType: typeOpts.respType || '',
+        tolerantDecode: Boolean(typeOpts.tolerantDecode),
       });
       this.ws.send(packet);
     });
@@ -342,8 +348,16 @@ export class FarmClient {
       }
 
       const RespType = this.lookupMessageType(entry.serviceName, entry.methodName, 'Reply', entry.respType || '');
-      const decoded = RespType.decode(msg.body);
-      entry.resolve(decoded);
+      try {
+        const decoded = RespType.decode(msg.body);
+        entry.resolve(decoded);
+      } catch (decodeErr) {
+        if (entry.tolerantDecode) {
+          entry.resolve({ __decodeFailed: true });
+        } else {
+          entry.reject(decodeErr);
+        }
+      }
     } catch (err) {
       console.error('[WS] 解包失败:', err.message);
     }

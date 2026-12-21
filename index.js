@@ -1,3 +1,6 @@
+import { installLogger } from './src/logger.js';
+installLogger();
+
 import { FarmClient } from './src/protocol/client.js';
 import { FarmActions } from './src/engine/farmActions.js';
 import { RiskGuard } from './src/risk/guard.js';
