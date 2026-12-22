@@ -1,17 +1,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG } from '../../config.js';
+import { getBagItems } from './farmActions.js';
 
 const TRAVEL_SVC = 'gamepb.travelpb.TravelService';
 const DOG_SVC = 'gamepb.dogpb.DogService';
 const ACTIVITY_SVC = 'gamepb.activitypb.ActivityService';
 const CARDBOOK_SVC = 'gamepb.cardbookpb.CardBookService';
+const COLLECTION_SVC = 'gamepb.collectionpb.CollectionService';
+const ITEM_SVC = 'gamepb.itempb.ItemService';
 
 const CHUANSHU_ACTIVITY_ID = 2026122501;
+const COLLECTION_CATEGORY = 1;
 const TRAVEL_INTERVAL_MS = 10 * 60 * 1000;
 const BOOK_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+const MAX_COLLECTION_ACTIVATIONS_PER_TICK = 6;
+const PAID_CURRENCY_IDS = new Set([1002, 1004, 1005]);
 
 let cachedCatalog = null;
+let cachedCollectionConfigs = null;
 
 function loadTravelCatalog() {
   if (cachedCatalog) return cachedCatalog;
@@ -22,6 +29,28 @@ function loadTravelCatalog() {
   }
   cachedCatalog = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
   return cachedCatalog;
+}
+
+function loadCollectionConfigs() {
+  if (cachedCollectionConfigs) return cachedCollectionConfigs;
+  const dir = path.resolve(process.cwd(), 'data', 'collections');
+  const readJson = (name) => {
+    const p = path.join(dir, name);
+    if (!fs.existsSync(p)) return [];
+    try {
+      return JSON.parse(fs.readFileSync(p, 'utf-8'));
+    } catch {
+      return [];
+    }
+  };
+  cachedCollectionConfigs = {
+    series: readJson('CollectionSeries.json'),
+    items: readJson('CollectionItem.json'),
+    starNeed: readJson('CollectionStarLevelNeed.json'),
+    scoreReward: readJson('CollectionScoreReward.json'),
+    conditions: readJson('CollectionCondition.json'),
+  };
+  return cachedCollectionConfigs;
 }
 
 function num(v) {
@@ -53,6 +82,38 @@ function unpackVarints(bytes) {
   return out;
 }
 
+function parseCostItems(itemsNeed, collectionId) {
+  if (!itemsNeed) return [];
+  return String(itemsNeed)
+    .split(';')
+    .filter(Boolean)
+    .map((part) => {
+      const [idStr, countStr] = part.split(':');
+      const itemId = idStr === '0' ? Number(collectionId) : Number(idStr);
+      const count = BigInt(countStr || '0');
+      return { itemId, count };
+    })
+    .filter((row) => row.itemId > 0 && row.count > 0n);
+}
+
+function collectionConditionsMet(value, ownedMap, cfg) {
+  if (!value) return true;
+  return String(value)
+    .split(';')
+    .filter(Boolean)
+    .every((idStr) => {
+      const cond = (cfg.conditions || []).find((row) => Number(row.condition_id) === Number(idStr));
+      if (!cond || Number(cond.condition_type) !== 3) return false;
+      const targetIds = (cfg.items || [])
+        .filter((it) => Number(it.series_id) === Number(cond.target_series_id))
+        .map((it) => String(it.item_id));
+      const matched = targetIds.filter(
+        (itemId) => Number(ownedMap.get(itemId)?.star_level || 0) >= Number(cond.required_star_level)
+      ).length;
+      return matched >= Number(cond.required_count);
+    });
+}
+
 export class TravelActions {
   constructor(client, guard, logFn = (m) => console.log(m)) {
     this.client = client;
@@ -71,7 +132,19 @@ export class TravelActions {
     this.lastRunAt = Date.now();
 
     const catalog = loadTravelCatalog();
-    const summary = { initial: 0, letters: 0, settle: 0, pass: 0, cards: 0, book: 0, bought: 0, trip: 0, guard: 0 };
+    const summary = {
+      initial: 0,
+      letters: 0,
+      settle: 0,
+      pass: 0,
+      cards: 0,
+      book: 0,
+      collections: 0,
+      collectionScore: 0,
+      bought: 0,
+      trip: 0,
+      guard: 0,
+    };
 
     let data = await this.fetchTravelInfo();
     if (!data) return;
@@ -132,10 +205,13 @@ export class TravelActions {
     // 5. 收好友赠送的明信片（CardBookService.GetCardInbox -> ClaimCardGift）
     summary.cards += await this.claimCardGifts();
 
-    // 6. 低频检查四川明信片图鉴进度奖励（每 30 分钟最多一次）
+    // 6. 低频检查四川明信片图鉴进度 + 川蜀文创藏品激活（0→1星）+ 藏品评分奖励（每 30 分钟最多一次）
     if (Date.now() - this.lastBookCheckAt >= BOOK_CHECK_INTERVAL_MS) {
       this.lastBookCheckAt = Date.now();
       summary.book += await this.claimBookProgress(catalog);
+      if (CONFIG.farm.travelAutoActivateCollection) {
+        await this.runCollectionAutomation(summary);
+      }
     }
 
     // 7. 自动派宠物犬出游
@@ -150,6 +226,8 @@ export class TravelActions {
     if (summary.pass) parts.push(`川蜀战令 ${summary.pass}`);
     if (summary.cards) parts.push(`收赠卡 ${summary.cards}`);
     if (summary.book) parts.push(`图鉴奖励 ${summary.book}`);
+    if (summary.collections) parts.push(`藏品激活 ${summary.collections}`);
+    if (summary.collectionScore) parts.push(`藏品评分 ${summary.collectionScore}`);
     if (summary.bought) parts.push(`买食物 ${summary.bought}`);
     if (summary.trip) parts.push(`出发 ${summary.trip}`);
     if (summary.guard) parts.push(`换岗看护 ${summary.guard}`);
@@ -370,6 +448,145 @@ export class TravelActions {
     return claimed;
   }
 
+  /**
+   * 对齐源站 travel-auto.ts & collections.ts：
+   * 1) 自动激活 0 星（未激活）且已解锁、材料足够的文创藏品（只做 0→1 激活，不做升星，绝不花付费货币）；
+   * 2) 激活后再检查藏品评分里程碑，自动领取所有已达标未领的评分奖励。
+   */
+  async runCollectionAutomation(summary) {
+    const cfg = loadCollectionConfigs();
+    if (!cfg.series.length || !cfg.items.length) return;
+
+    const readDetail = async () => {
+      const rep = await this.client.call(COLLECTION_SVC, 'GetCollections', {
+        categories: [COLLECTION_CATEGORY],
+      });
+      return (rep?.details || []).find((d) => num(d.category) === COLLECTION_CATEGORY) || null;
+    };
+
+    try {
+      let detail = await readDetail();
+      if (!detail) return;
+
+      const ownedMap = new Map(
+        (detail.collections || []).map((row) => [str(row.collection_id), row])
+      );
+
+      // 查找可激活（0→1 星）的候选藏品
+      const candidates = [];
+      let needBagCheck = false;
+      for (const series of cfg.series) {
+        if (num(series.category) !== COLLECTION_CATEGORY) continue;
+        if (!collectionConditionsMet(series.unlock_condition_ids, ownedMap, cfg)) continue;
+        const seriesItems = cfg.items.filter((it) => num(it.series_id) === num(series.series_id));
+        for (const item of seriesItems) {
+          const id = num(item.item_id);
+          const state = ownedMap.get(String(id));
+          if (!state || num(state.star_level) !== 0) continue;
+          if (!collectionConditionsMet(item.unlock_condition_ids, ownedMap, cfg)) continue;
+
+          const starEntry = cfg.starNeed.find(
+            (row) => num(row.series_id) === num(series.series_id) && num(row.star_level) === 1
+          );
+          const costs = parseCostItems(starEntry?.items_need, id);
+          if (!costs.length) continue;
+          if (costs.some((c) => PAID_CURRENCY_IDS.has(c.itemId))) continue;
+
+          const selfCost = costs.find((c) => c.itemId === id);
+          const ownCount = BigInt(str(state.own_count || '0'));
+          if (!selfCost || ownCount < selfCost.count) continue;
+
+          if (costs.some((c) => c.itemId !== id)) needBagCheck = true;
+          candidates.push({ id, costs });
+        }
+      }
+
+      // 如需消耗背包额外材料，查一次背包核对未锁定余额
+      let bagFreeMap = null;
+      if (needBagCheck && candidates.length > 0) {
+        try {
+          const bag = await this.client.call(ITEM_SVC, 'Bag', {});
+          bagFreeMap = new Map();
+          for (const it of getBagItems(bag)) {
+            if (it?.locked === true || it?.locked === 1 || it?.locked === '1') continue;
+            const itemId = num(it.id);
+            const cnt = BigInt(str(it.count || '0'));
+            if (itemId > 0 && cnt > 0n) {
+              bagFreeMap.set(itemId, (bagFreeMap.get(itemId) || 0n) + cnt);
+            }
+          }
+        } catch {
+          bagFreeMap = null;
+        }
+      }
+
+      let activated = 0;
+      for (const cand of candidates.slice(0, MAX_COLLECTION_ACTIVATIONS_PER_TICK)) {
+        const extraCosts = cand.costs.filter((c) => c.itemId !== cand.id);
+        if (extraCosts.length > 0) {
+          if (!bagFreeMap) continue;
+          const ok = extraCosts.every((c) => (bagFreeMap.get(c.itemId) || 0n) >= c.count);
+          if (!ok) continue;
+        }
+
+        await this.guard.waitAction();
+        try {
+          await this.client.call(COLLECTION_SVC, 'UpgradeCollection', {
+            category: COLLECTION_CATEGORY,
+            collection_id: cand.id,
+          });
+          activated++;
+          summary.collections++;
+          if (bagFreeMap) {
+            for (const c of extraCosts) {
+              bagFreeMap.set(c.itemId, (bagFreeMap.get(c.itemId) || 0n) - c.count);
+            }
+          }
+          this.log(`[藏品] 已自动激活文创藏品 #${cand.id} (0→1星)`);
+        } catch (e) {
+          this.log(`[藏品] 激活藏品 #${cand.id} 失败: ${e.message}`, 'WARN');
+          break;
+        }
+      }
+
+      // 激活后评分会变化，重新读一次快照再判评分奖励
+      if (activated > 0) {
+        await this.guard.waitAction();
+        detail = (await readDetail()) || detail;
+      }
+
+      const currentScore = num(detail?.current_score);
+      const claimedScore = num(detail?.claimed_reward_score);
+      const claimableMilestones = (cfg.scoreReward || [])
+        .filter(
+          (row) =>
+            num(row.category) === COLLECTION_CATEGORY &&
+            num(row.score) <= currentScore &&
+            num(row.score) > claimedScore
+        )
+        .sort((a, b) => num(a.score) - num(b.score));
+
+      if (claimableMilestones.length > 0) {
+        await this.guard.waitAction();
+        try {
+          const rep = await this.client.call(COLLECTION_SVC, 'ClaimCollectionReward', {
+            category: COLLECTION_CATEGORY,
+          });
+          summary.collectionScore++;
+          const scoresText = claimableMilestones.map((m) => num(m.score)).join('/');
+          const rewardCount = Array.isArray(rep?.total_rewards) ? rep.total_rewards.length : 0;
+          this.log(
+            `[藏品] 已领取藏品评分奖励（达标档位 ${scoresText} 分${rewardCount > 0 ? `，共 ${rewardCount} 项` : ''}）`
+          );
+        } catch (e) {
+          this.log(`[藏品] 领取藏品评分奖励失败: ${e.message}`, 'WARN');
+        }
+      }
+    } catch (e) {
+      this.log(`[藏品] 检查文创藏品异常: ${e.message}`, 'WARN');
+    }
+  }
+
   buildDogList(data, catalog, guardDogId) {
     const nowSec = Math.floor(Date.now() / 1000);
     const ownedMap = new Map((data?.trip?.owned_dogs || []).map((s) => [str(s.dog_id), num(s.state)]));
@@ -555,12 +772,15 @@ export class TravelActions {
         if (settled.claimed) {
           summary.settle++;
           await this.guard.waitAction();
-          await this.client.call(TRAVEL_SVC, 'PlaceItem', payload).then(() => {
-            summary.trip++;
-            this.log(`[宠物旅行] 补领结算后已出发: ${chosenDog.name} 带「${food.name}」`);
-          }).catch((e2) => {
-            this.log(`[宠物旅行] 补领结算后出发仍失败: ${e2.message}`, 'WARN');
-          });
+          await this.client
+            .call(TRAVEL_SVC, 'PlaceItem', payload)
+            .then(() => {
+              summary.trip++;
+              this.log(`[宠物旅行] 补领结算后已出发: ${chosenDog.name} 带「${food.name}」`);
+            })
+            .catch((e2) => {
+              this.log(`[宠物旅行] 补领结算后出发仍失败: ${e2.message}`, 'WARN');
+            });
         }
       } else {
         this.log(`[宠物旅行] 出发失败: ${e.message}`, 'WARN');
@@ -576,9 +796,7 @@ export class TravelActions {
       if (!freshGuard) {
         const freshData = (await this.fetchTravelInfo()) || data;
         const dogs = this.buildDogList(freshData, catalog, '');
-        const replacement = dogs.find(
-          (d) => d.id !== chosenDog.id && d.state !== 2 && d.state !== 4
-        );
+        const replacement = dogs.find((d) => d.id !== chosenDog.id && d.state !== 2 && d.state !== 4);
         if (replacement) {
           await this.guard.waitAction();
           await this.client

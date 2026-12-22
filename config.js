@@ -51,16 +51,20 @@ export const CONFIG = {
     autoPetTravel: true,          // 自动宠物旅行 + 川蜀纪行（领信/结算/战令/明信片/自动出游）
     travelGuardSwap: true,        // 出游时允许临时收回守护犬，出发后自动派另一只接替看护
     travelBuyFoodGold: true,      // 行囊食物缺货时允许用金币自动购买 1 份（绝不花点券/钻石）
+    travelAutoActivateCollection: true, // 川蜀文创藏品自动激活（仅 0→1 星，不升星）+ 自动领藏品评分奖励
 
     // 好友互动（默认开启：按摘要过滤，单次操作约 1.6 秒拟人间隔；夜间由调度器按类隔离 2~5 分钟）
     autoAcceptFriends: true,      // 自动同意好友申请
     helpFriends: true,            // 帮好友浇水/除草/除虫
+    stopHelpWhenExpLimit: true,   // 帮扶经验达今日上限后停止纯帮扶进门（跨日自动恢复）
     stealFriends: true,           // 偷好友成熟作物
     stealFriendRanch: true,       // 偷好友牧场产物
+    friendRanchMaxPerRound: 3,    // 好友牧场单轮最多拜访人数（对齐源站，避免久占场景 2）
     knownFriendGids: [],          // 可选：手动补充已知 QQ 好友 GID（也会自动从最近访客记录收录到 data/known-friends.json）
 
     defaultSeedId: 0,             // 0 = 自动选当前等级可买的最高级种子；填具体 ID 则固定种该种子
-    fertilizerId: 1011,           // 1011=普通化肥, 1012=有机化肥
+    fertilizerMode: 'both',       // 'both'=普通+有机都施, 'normal'=仅普通(1011), 'organic'=仅有机(1012)
+    fertilizerId: 1011,           // 仅 fertilizerMode='normal' 时生效，1011=普通化肥, 1012=有机化肥
   },
 
   risk: {

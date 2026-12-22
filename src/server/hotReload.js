@@ -1,13 +1,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import os from 'node:os';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { CONFIG } from '../../config.js';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PANEL_HTML = fs.readFileSync(path.join(__dirname, 'panel.html'), 'utf-8');
 
 function readJson(req) {
   return new Promise((resolve, reject) => {
@@ -91,13 +85,8 @@ export function startHotReloadServer(scheduler) {
     const rawPath = String(req.url || '/').split('?')[0];
     const pathname = rawPath.replace(/\/+$/, '') || '/';
 
-    if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-      const html = PANEL_HTML.replace(
-        '__AUTO_PANEL_TOKEN__',
-        () => String(CONFIG.hotReloadToken || '').replace(/['"\\<>&\r\n]/g, '')
-      );
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(html);
+    if (req.method === 'GET' && pathname === '/') {
+      sendJson(res, 200, { ok: true, service: 'qq-farm-bot', uptime: Math.floor(process.uptime()) });
       return;
     }
 
@@ -204,7 +193,7 @@ export function startHotReloadServer(scheduler) {
           if (Number.isInteger(risk.sleepStartHour)) CONFIG.risk.sleepStartHour = risk.sleepStartHour;
           if (Number.isInteger(risk.sleepEndHour)) CONFIG.risk.sleepEndHour = risk.sleepEndHour;
         }
-        scheduler.log('已通过面板更新运行配置');
+        scheduler.log('已通过接口更新运行配置');
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -271,14 +260,13 @@ export function startHotReloadServer(scheduler) {
   server.listen(CONFIG.hotReloadPort, CONFIG.hotReloadHost, () => {
     const port = CONFIG.hotReloadPort;
     const host = CONFIG.hotReloadHost;
-    console.log(`[Panel] 控制台面板已启动: http://${host}:${port}`);
+    console.log(`[HotReload] 热更新与 CodeHelper 接口已监听: ${host}:${port}`);
     if (host === '0.0.0.0' || host === '::') {
-      console.log(`[Panel] 本机访问地址: http://127.0.0.1:${port}`);
       const nets = os.networkInterfaces();
       for (const infos of Object.values(nets)) {
         for (const info of infos || []) {
           if (info.family === 'IPv4' && !info.internal) {
-            console.log(`[Panel] 局域网访问地址: http://${info.address}:${port}`);
+            console.log(`[HotReload] 局域网地址: ${info.address}:${port}`);
           }
         }
       }

@@ -20,6 +20,7 @@ export class FarmClient {
     this.hbTimer = null;
     this.heartbeatMisses = 0;
     this.onKickout = null;
+    this.onDogSkillGiftPending = null;
     this.aceTimers = [];
     this.aceAntiRunning = false;
     this.lastSpeedCheckAt = 0;
@@ -432,6 +433,15 @@ export class FarmClient {
             if (Number(n.basic.level || 0) > 0) this.userInfo.level = Number(n.basic.level);
             if (Number(n.basic.gold || 0) >= 0) this.userInfo.gold = Number(n.basic.gold);
             if (Number(n.basic.exp || 0) >= 0) this.userInfo.exp = Number(n.basic.exp);
+          }
+        }
+      } else if (type.includes('PendingGiftCountNotify')) {
+        const PendingGiftCountNotify = this.tryLookup('gamepb.dogpb.PendingGiftCountNotify');
+        if (PendingGiftCountNotify) {
+          const n = PendingGiftCountNotify.decode(ev.body);
+          const count = Math.max(0, Number(n.count || 0));
+          if (count > 0 && typeof this.onDogSkillGiftPending === 'function') {
+            this.onDogSkillGiftPending(count);
           }
         }
       }

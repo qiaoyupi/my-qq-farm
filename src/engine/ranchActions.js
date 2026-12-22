@@ -18,6 +18,7 @@ const TASK_SVC = 'gamepb.taskpb.TaskService';
 const VISIT_SVC = 'gamepb.visitpb.VisitService';
 
 const FRIEND_SCAN_INTERVAL_MS = 10 * 60 * 1000;
+const FRIEND_INVALID_COOLDOWN_MS = 30 * 60 * 1000;
 const BOOK_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 const LAB_FACILITY_ID = 8001001;
 const LAB_REQUIRED_LEVEL = 26;
@@ -143,6 +144,7 @@ export class RanchActions {
     this.lastBookCheckAt = 0;
     this.nextActionAtMs = Infinity;
     this.doneDates = new Map();
+    this.friendCooldownUntil = new Map();
   }
 
   isDoneToday(key) {
@@ -1245,20 +1247,34 @@ export class RanchActions {
     const allFriends = await fetchFriends(this.client, 2, this.log).catch(() => []);
     if (!allFriends.length) return;
 
-    const hasStatusSummary = allFriends.some((f) => Boolean(f.big_farm_status));
+    const now = Date.now();
+    const eligible = allFriends.filter((f) => {
+      const gid = Number(f.gid || 0);
+      if (gid <= 0) return false;
+      const until = this.friendCooldownUntil.get(gid) || 0;
+      if (until > now) return false;
+      if (until > 0) this.friendCooldownUntil.delete(gid);
+      return true;
+    });
+    if (!eligible.length) return;
+
+    const hasStatusSummary = eligible.some((f) => Boolean(f.big_farm_status));
     const targets = hasStatusSummary
-      ? allFriends.filter(
+      ? eligible.filter(
           (f) =>
             f.big_farm_status?.can_steal ||
             Number(f.big_farm_status?.steal_lot_count || 0) > 0 ||
             f.big_farm_status?.can_help ||
             f.big_farm_status?.has_hazard
         )
-      : allFriends;
+      : eligible;
     if (!targets.length) return;
 
+    const maxPerRound = Math.max(1, Number(CONFIG.farm.friendRanchMaxPerRound || 3));
+    const batch = shuffle(targets).slice(0, maxPerRound);
+
     const summary = { visited: 0, stolen: 0, cleaned: 0, produced: 0, stroked: 0 };
-    for (const f of shuffle(targets)) {
+    for (const f of batch) {
       const gid = Number(f.gid);
       summary.visited++;
       const res = await this.visitOneFriendRanch(gid);
@@ -1395,8 +1411,12 @@ export class RanchActions {
           if (this.isDoneToday('ranch_stroke_exhausted')) break;
         }
       }
-    } catch {
-      // 好友可能未开通牧场或已设置限制，静默跳过
+    } catch (e) {
+      const msg = String(e?.message || '');
+      if (/1002002|非好友|不是好友|无权限|访问受限/i.test(msg)) {
+        this.friendCooldownUntil.set(gid, Date.now() + FRIEND_INVALID_COOLDOWN_MS);
+        this.log(`[好友牧场] GID=${gid} 暂不可访问(${msg})，30 分钟内跳过`, 'WARN');
+      }
     } finally {
       if (enteredHost && this.client.isConnected()) {
         await this.client

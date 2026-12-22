@@ -239,29 +239,43 @@ export class FarmActions {
     return seedId;
   }
 
+  resolveFertilizerIds() {
+    const mode = String(CONFIG.farm.fertilizerMode || 'normal').toLowerCase();
+    if (mode === 'both') return [1011, 1012];
+    if (mode === 'organic') return [1012];
+    return [Number(CONFIG.farm.fertilizerId || 1011)];
+  }
+
   async fertilize(landIds) {
     const ids = Array.isArray(landIds) ? landIds : [landIds];
-    if (!ids.length) return null;
-    const fertilizerId = Number(CONFIG.farm.fertilizerId || 1011);
-    if (this.isFertilizerEmpty(fertilizerId)) return null;
-    try {
-      console.log(`[Action] 施肥地块 ${ids.length > 1 ? `(${ids.length} 块)` : `#${ids[0]}`}`);
-      return await this.client.call(PLANT_SVC, 'Fertilize', {
-        land_ids: ids,
-        fertilizer_id: fertilizerId,
-      });
-    } catch (e) {
-      const msg = String(e?.message || '');
-      if (msg.includes('1000019') || msg.includes('容器不足') || msg.includes('容器为空')) {
-        console.warn('[Action] 化肥容器已空，5 分钟内暂停施肥');
-        this.fertilizerEmptyUntil.set(fertilizerId, Date.now() + 5 * 60 * 1000);
-        return null;
+    if (!ids.length) return 0;
+    const fertIds = this.resolveFertilizerIds();
+    let appliedTypes = 0;
+
+    for (const fertilizerId of fertIds) {
+      if (this.isFertilizerEmpty(fertilizerId)) continue;
+      const label = fertilizerId === 1012 ? '有机化肥' : '普通化肥';
+      try {
+        console.log(`[Action] 施${label} ${ids.length > 1 ? `(${ids.length} 块)` : `#${ids[0]}`}`);
+        await this.client.call(PLANT_SVC, 'Fertilize', {
+          land_ids: ids,
+          fertilizer_id: fertilizerId,
+        });
+        appliedTypes += 1;
+      } catch (e) {
+        const msg = String(e?.message || '');
+        if (msg.includes('1000019') || msg.includes('容器不足') || msg.includes('容器为空')) {
+          console.warn(`[Action] ${label}容器已空，5 分钟内暂停施${label}`);
+          this.fertilizerEmptyUntil.set(fertilizerId, Date.now() + 5 * 60 * 1000);
+          continue;
+        }
+        if (msg.includes('1001024') || msg.includes('1001025')) {
+          continue;
+        }
+        throw e;
       }
-      if (msg.includes('1001024') || msg.includes('1001025')) {
-        return null;
-      }
-      throw e;
     }
+    return appliedTypes;
   }
 
   async careBatch(waterIds = [], weedIds = [], insectIds = [], socialEventItemIds = []) {

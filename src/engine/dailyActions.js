@@ -38,6 +38,8 @@ const FERTILIZER_PACK_IDS = new Set([
 const NORMAL_FERT_HOURS = new Map([[80001, 1], [80002, 4], [80003, 8], [80004, 12]]);
 const ORGANIC_FERT_HOURS = new Map([[80011, 1], [80012, 4], [80013, 8], [80014, 12]]);
 const CONTAINER_LIMIT_HOURS = 990;
+const CHARITY_SETTLEMENT_GIFT_ID = 101604;
+const CHARITY_GIFT_COOLDOWN_MS = 5 * 60 * 1000;
 
 function todayKey() {
   const d = new Date();
@@ -54,6 +56,8 @@ export class DailyActions {
     this.guard = guard;
     this.log = logFn;
     this.doneDates = new Map();
+    this.lastEmailCheckAt = 0;
+    this.lastCharityGiftCheckAt = 0;
     this.lastIllustratedCheckAt = 0;
     this.lastSolarCheckAt = 0;
     this.lastMysteryCheckAt = 0;
@@ -76,10 +80,11 @@ export class DailyActions {
     if (CONFIG.farm.autoOpenFertilizerPacks) {
       await this.openFertilizerPacks().catch((e) => this.log(`开启化肥礼包失败: ${e.message}`, 'WARN'));
     }
+    await this.openCharitySettlementGifts().catch((e) => this.log(`开启公益结算礼包失败: ${e.message}`, 'WARN'));
     if (CONFIG.farm.autoTask) {
       await this.claimTasks().catch((e) => this.log(`领取任务失败: ${e.message}`, 'WARN'));
     }
-    if (CONFIG.farm.autoEmail && !this.isDoneToday('email')) {
+    if (CONFIG.farm.autoEmail && Date.now() - this.lastEmailCheckAt >= PERIODIC_CHECK_MS) {
       await this.claimEmails().catch((e) => this.log(`领取邮箱失败: ${e.message}`, 'WARN'));
     }
     if (CONFIG.farm.autoFreeGifts) {
@@ -197,6 +202,40 @@ export class DailyActions {
     return opened;
   }
 
+  async openCharitySettlementGifts() {
+    const now = Date.now();
+    if (now - this.lastCharityGiftCheckAt < CHARITY_GIFT_COOLDOWN_MS) return 0;
+    this.lastCharityGiftCheckAt = now;
+
+    const bag = await this.client.call(ITEM_SVC, 'Bag', {});
+    const gifts = getBagItems(bag).filter(
+      (it) => Number(it?.id || 0) === CHARITY_SETTLEMENT_GIFT_ID && !isLocked(it) && Number(it?.count || 0) > 0
+    );
+    if (gifts.length === 0) return 0;
+
+    let opened = 0;
+    for (const it of gifts) {
+      const count = Math.max(1, Number(it.count || 0));
+      await this.guard.waitAction();
+      try {
+        await this.client.call(ITEM_SVC, 'Use', {
+          item: {
+            id: CHARITY_SETTLEMENT_GIFT_ID,
+            count,
+            uid: Number(it.uid || 0),
+          },
+        });
+        opened += count;
+      } catch {
+        // 背包变化或暂不可用时下次再试
+      }
+    }
+    if (opened > 0) {
+      this.log(`[仓库] 自动开启公益小红花结算礼包 x${opened}`);
+    }
+    return opened;
+  }
+
   async claimTasks() {
     const reply = await this.client.call(TASK_SVC, 'TaskInfo', {});
     const ti = reply?.task_info;
@@ -254,7 +293,15 @@ export class DailyActions {
       this.lastIllustratedCheckAt = Date.now();
       for (const type of [1, 2]) {
         try {
-          await this.client.call(ILLUSTRATED_SVC, 'ClaimAllRewardsV2', { type });
+          const levelRep = await this.client.call(ILLUSTRATED_SVC, 'GetIllustratedLevelListV2', { type });
+          const hasClaimable = (levelRep?.level_list || []).some((v) => v && v.can_claim && !v.claimed);
+          if (!hasClaimable) continue;
+          await this.guard.waitAction();
+          const rep = await this.client.call(ILLUSTRATED_SVC, 'ClaimAllRewardsV2', { type });
+          if (rep?.claimed_level_ids?.length > 0) {
+            claimed += rep.claimed_level_ids.length;
+            this.log(`[图鉴] 已领取${type === 1 ? '普通' : '变异'}图鉴等级奖励 x${rep.claimed_level_ids.length}`);
+          }
         } catch {
           // 无可领图鉴奖励时静默
         }
@@ -265,6 +312,7 @@ export class DailyActions {
   }
 
   async claimEmails() {
+    this.lastEmailCheckAt = Date.now();
     let totalClaimed = 0;
     for (const boxType of [1, 2]) {
       try {
@@ -288,7 +336,6 @@ export class DailyActions {
         }
       } catch {}
     }
-    this.markDoneToday('email');
     if (totalClaimed > 0) this.log(`[邮箱] 已一键领取 ${totalClaimed} 封奖励邮件`);
     return totalClaimed;
   }

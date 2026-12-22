@@ -6,11 +6,21 @@ const VISIT_SVC = 'gamepb.visitpb.VisitService';
 const PLANT_SVC = 'gamepb.plantpb.PlantService';
 const PHASE_MATURE = 6;
 const SCAN_INTERVAL_MS = 2 * 60 * 1000;
+const HELP_LIMIT_OP_IDS = [10001, 10002, 10005, 10006, 10007];
+
+function todayKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
 
 function toMs(ts) {
   const n = Number(ts || 0);
   if (!n) return 0;
   return n > 1e12 ? n : n * 1000;
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
 function shuffle(arr) {
@@ -28,50 +38,127 @@ export class FriendActions {
     this.guard = guard;
     this.log = logFn;
     this.lastRunAt = 0;
+    this.lastResetDate = todayKey();
+    this.operationLimits = new Map();
+    this.canGetHelpExp = true;
+  }
+
+  checkDailyReset() {
+    const today = todayKey();
+    if (this.lastResetDate !== today) {
+      const wasDisabled = !this.canGetHelpExp;
+      this.operationLimits.clear();
+      this.canGetHelpExp = true;
+      this.lastResetDate = today;
+      if (wasDisabled) {
+        this.log('[好友] 跨日重置，已自动恢复好友帮扶');
+      }
+    }
+  }
+
+  updateOperationLimits(limits) {
+    if (!Array.isArray(limits) || limits.length === 0) return;
+    this.checkDailyReset();
+    for (const limit of limits) {
+      const id = Number(limit?.id || 0);
+      if (id <= 0) continue;
+      const data = {
+        dayTimes: Number(limit.day_times || 0),
+        dayTimesLimit: Number(limit.day_times_lt || 0),
+        dayExpTimes: Number(limit.day_exp_times || 0),
+        dayExpTimesLimit: Number(limit.day_ex_times_lt || 0),
+      };
+      this.operationLimits.set(id, data);
+    }
+    if (CONFIG.farm.stopHelpWhenExpLimit && this.canGetHelpExp) {
+      const helpLimits = HELP_LIMIT_OP_IDS.map((id) => this.operationLimits.get(id)).filter(Boolean);
+      if (
+        helpLimits.length > 0 &&
+        helpLimits.every((l) => l.dayExpTimesLimit > 0 && l.dayExpTimes >= l.dayExpTimesLimit)
+      ) {
+        this.markHelpExpLimitReached();
+      }
+    }
+  }
+
+  markHelpExpLimitReached() {
+    if (!this.canGetHelpExp) return;
+    this.canGetHelpExp = false;
+    this.log('[好友] 今日帮扶经验已达上限，停止纯帮扶进门（跨日自动恢复）');
+  }
+
+  async checkExpGainAfterHelp(beforeExp) {
+    if (!CONFIG.farm.stopHelpWhenExpLimit || !this.canGetHelpExp) return;
+    if (beforeExp <= 0) return;
+    await sleep(200);
+    const afterExp = Number(this.client.userInfo?.exp || 0);
+    if (afterExp > 0 && afterExp <= beforeExp) {
+      this.markHelpExpLimitReached();
+    }
+  }
+
+  isHelpAllowed() {
+    return Boolean(CONFIG.farm.helpFriends) && (!CONFIG.farm.stopHelpWhenExpLimit || this.canGetHelpExp);
   }
 
   async runRoutine(force = false) {
     if (!CONFIG.farm.autoAcceptFriends && !CONFIG.farm.helpFriends && !CONFIG.farm.stealFriends) {
-      return;
+      return { visited: 0, totalHelp: 0, totalSteal: 0 };
     }
 
-    if (!force && Date.now() - this.lastRunAt < SCAN_INTERVAL_MS) return;
+    if (!force && Date.now() - this.lastRunAt < SCAN_INTERVAL_MS) {
+      return { visited: 0, totalHelp: 0, totalSteal: 0 };
+    }
     this.lastRunAt = Date.now();
+    this.checkDailyReset();
 
     if (CONFIG.farm.autoAcceptFriends) {
       await this.acceptApplications().catch((e) => this.log(`处理好友申请失败: ${e.message}`, 'WARN'));
     }
 
-    if (!CONFIG.farm.helpFriends && !CONFIG.farm.stealFriends) return;
+    if (!CONFIG.farm.helpFriends && !CONFIG.farm.stealFriends) {
+      return { visited: 0, totalHelp: 0, totalSteal: 0 };
+    }
+    if (!CONFIG.farm.stealFriends && !this.isHelpAllowed()) {
+      return { visited: 0, totalHelp: 0, totalSteal: 0 };
+    }
 
     const allFriends = await fetchFriends(this.client, 1, this.log).catch((e) => {
       this.log(`获取好友列表失败: ${e.message}`, 'WARN');
       return [];
     });
-    if (!allFriends.length) return;
+    if (!allFriends.length) return { visited: 0, totalHelp: 0, totalSteal: 0 };
 
-    // 优先利用好友摘要只访问有可偷/可帮扶的好友
+    // 优先利用好友摘要只访问有可偷/可帮扶的好友（帮扶经验满后过滤掉纯帮扶好友）
     const hasPlantSummary = allFriends.some((f) => Boolean(f.plant));
+    const helpAllowed = this.isHelpAllowed();
     const candidates = hasPlantSummary
-      ? allFriends.filter((f) => {
-          const p = f.plant;
-          if (!p) return false;
-          const canSteal = CONFIG.farm.stealFriends && Number(p.steal_plant_num || 0) > 0;
-          const canHelp =
-            CONFIG.farm.helpFriends &&
-            (Number(p.dry_num || 0) > 0 || Number(p.weed_num || 0) > 0 || Number(p.insect_num || 0) > 0);
-          return canSteal || canHelp;
-        })
-      : allFriends;
+      ? allFriends
+          .map((f) => {
+            const p = f.plant;
+            if (!p) return null;
+            const canSteal = CONFIG.farm.stealFriends && Number(p.steal_plant_num || 0) > 0;
+            const canHelp =
+              helpAllowed &&
+              (Number(p.dry_num || 0) > 0 || Number(p.weed_num || 0) > 0 || Number(p.insect_num || 0) > 0);
+            return canSteal || canHelp ? { friend: f, canSteal, canHelp } : null;
+          })
+          .filter(Boolean)
+      : allFriends.map((f) => ({
+          friend: f,
+          canSteal: Boolean(CONFIG.farm.stealFriends),
+          canHelp: helpAllowed,
+        }));
 
-    if (!candidates.length) return;
+    if (!candidates.length) return { visited: 0, totalHelp: 0, totalSteal: 0 };
 
     let visited = 0;
     let totalHelp = 0;
     let totalSteal = 0;
 
-    for (const f of shuffle(candidates)) {
-      const gid = Number(f.gid);
+    for (const item of shuffle(candidates)) {
+      if (!item.canSteal && !this.isHelpAllowed()) continue;
+      const gid = Number(item.friend.gid);
       const res = await this.visitOneFriend(gid);
       visited++;
       totalHelp += res.helpCount;
@@ -81,6 +168,7 @@ export class FriendActions {
     if (totalHelp > 0 || totalSteal > 0) {
       this.log(`[好友] 巡查 ${visited} 位好友完成: 帮扶 ${totalHelp} 块地，偷菜 ${totalSteal} 块地`);
     }
+    return { visited, totalHelp, totalSteal };
   }
 
   async visitOneFriend(gid) {
@@ -95,6 +183,7 @@ export class FriendActions {
       const waterIds = [];
       const farmIds = [];
       const stealIds = [];
+      const helpAllowed = this.isHelpAllowed();
 
       for (const l of lands) {
         if (!l?.unlocked || !l?.plant || Number(l.plant.id || 0) === 0) continue;
@@ -116,7 +205,7 @@ export class FriendActions {
           }
         }
 
-        if (CONFIG.farm.helpFriends) {
+        if (helpAllowed) {
           if (Number(plant.dry_num || 0) > 0 || hasDry) waterIds.push(id);
           if (
             (plant.weed_owners?.length || 0) > 0 ||
@@ -132,24 +221,50 @@ export class FriendActions {
         }
       }
 
-      if (waterIds.length > 0) {
+      if (waterIds.length > 0 && this.isHelpAllowed()) {
         await this.guard.waitAction();
-        await this.client.call(PLANT_SVC, 'WaterLand', { land_ids: waterIds, host_gid: gid }).catch(() => {});
-        helpCount += waterIds.length;
+        const beforeExp = Number(this.client.userInfo?.exp || 0);
+        const waterReply = await this.client
+          .call(PLANT_SVC, 'WaterLand', { land_ids: waterIds, host_gid: gid })
+          .catch(() => null);
+        if (waterReply) {
+          this.updateOperationLimits(waterReply.operation_limits);
+          await this.checkExpGainAfterHelp(beforeExp);
+          helpCount += waterIds.length;
+        }
       }
-      if (farmIds.length > 0) {
+      if (farmIds.length > 0 && this.isHelpAllowed()) {
         await this.guard.waitAction();
-        await this.client
+        const beforeExp = Number(this.client.userInfo?.exp || 0);
+        const farmReply = await this.client
           .call(PLANT_SVC, 'Farming', { land_ids: farmIds, host_gid: gid, field_3: 0, field_4: 2 })
-          .catch(() => {});
-        helpCount += farmIds.length;
+          .catch(() => null);
+        if (farmReply) {
+          this.updateOperationLimits(farmReply.operation_limits);
+          const results = Array.isArray(farmReply?.results) ? farmReply.results : [];
+          if (results.length > 0) {
+            await this.checkExpGainAfterHelp(beforeExp);
+          }
+          const dogGiftCount = results.reduce((sum, r) => {
+            return Number(r?.reward?.id || 0) === 101351
+              ? sum + Math.max(0, Number(r?.reward?.count || 0))
+              : sum;
+          }, 0);
+          if (dogGiftCount > 0) {
+            this.log(`[好友] 帮扶触发护主犬「同气连枝」，获得礼包 x${dogGiftCount}`);
+          }
+          helpCount += farmIds.length;
+        }
       }
       if (stealIds.length > 0) {
         await this.guard.waitAction();
-        await this.client
+        const stealReply = await this.client
           .call(PLANT_SVC, 'Harvest', { land_ids: stealIds, host_gid: gid, is_all: false })
-          .catch(() => {});
-        stealCount += stealIds.length;
+          .catch(() => null);
+        if (stealReply) {
+          this.updateOperationLimits(stealReply.operation_limits);
+          stealCount += stealIds.length;
+        }
       }
     } catch {
       // 单个好友访问失败跳过

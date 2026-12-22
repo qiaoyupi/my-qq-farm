@@ -19,6 +19,41 @@ export class PetActions {
     this.guard = guard;
     this.log = logFn;
     this.lastRunAt = 0;
+    this.pendingGiftClaim = null;
+  }
+
+  async claimPendingSkillGifts(pendingCountHint = 0, source = '即时推送') {
+    if (!CONFIG.farm.autoPetCare) return 0;
+    if (this.pendingGiftClaim) return this.pendingGiftClaim;
+
+    const task = (async () => {
+      try {
+        let pendingCount = Math.max(0, Number(pendingCountHint || 0));
+        if (pendingCount <= 0) {
+          const info = await this.client.call(DOG_SVC, 'GetDogInfo', {});
+          pendingCount = Math.max(0, Number(info?.pending_gift_count || 0));
+        }
+        if (pendingCount <= 0) return 0;
+
+        await this.guard.waitAction();
+        const claim = await this.client.call(DOG_SVC, 'ClaimSkillGifts', {});
+        const claimed = Math.max(0, Number(claim?.claimed_count || claim?.item?.count || pendingCount));
+        if (claimed > 0) {
+          this.log(`[宠物] 已领取同气连枝礼包 x${claimed}（${source}）`);
+        }
+        return claimed;
+      } catch (e) {
+        this.log(`[宠物] 领取同气连枝礼包失败: ${e.message}`, 'WARN');
+        return 0;
+      }
+    })();
+
+    this.pendingGiftClaim = task;
+    try {
+      return await task;
+    } finally {
+      if (this.pendingGiftClaim === task) this.pendingGiftClaim = null;
+    }
   }
 
   async runRoutine() {
@@ -33,11 +68,7 @@ export class PetActions {
 
       // 1. 领取护主犬“同气连枝”待拾取礼包
       if (pendingGifts > 0) {
-        await this.guard.waitAction();
-        const claim = await this.client.call(DOG_SVC, 'ClaimSkillGifts', {}).catch(() => null);
-        if (claim) {
-          this.log(`[宠物] 已领取同气连枝礼包 x${Number(claim.claimed_count || pendingGifts)}`);
-        }
+        await this.claimPendingSkillGifts(pendingGifts, '定期巡查');
       }
 
       // 2. 自动补狗粮

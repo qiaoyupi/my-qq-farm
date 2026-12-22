@@ -51,6 +51,12 @@ export class FarmScheduler {
       this.client.close();
       this.notify(`【QQ农场熔断】账号被踢下线，请重新抓包更新 code。原因: ${reason}`).catch(() => {});
     };
+
+    // 对齐源站 worker.ts：收到服务端 PendingGiftCountNotify 推送后立即领取同气连枝礼包
+    this.client.onDogSkillGiftPending = (count) => {
+      if (!this.running || this.paused || this.guard.circuitOpen || !CONFIG.farm.autoPetCare) return;
+      this.pets.claimPendingSkillGifts(count, '服务端推送').catch(() => {});
+    };
   }
 
   log(msg, level = 'INFO') {
@@ -181,6 +187,7 @@ export class FarmScheduler {
 
     // 1. 批量收获成熟地块（对齐源站 farm/api.ts：优先数组批量发包，失败时退回逐块）
     const matureLands = CONFIG.farm.autoHarvest ? lands.filter((l) => l.isMature) : [];
+    let harvestedCount = 0;
     if (matureLands.length > 0) {
       await this.guard.waitAction();
       try {
@@ -189,6 +196,7 @@ export class FarmScheduler {
           l.isMature = false;
           l.isWithered = true;
         }
+        harvestedCount += matureLands.length;
         opCount += matureLands.length;
         mutated = true;
       } catch {
@@ -198,6 +206,7 @@ export class FarmScheduler {
             await this.actions.harvest(l.id);
             l.isMature = false;
             l.isWithered = true;
+            harvestedCount++;
             opCount++;
             mutated = true;
           } catch (e) {
@@ -205,6 +214,11 @@ export class FarmScheduler {
           }
         }
       }
+    }
+
+    // 收获后立即卖果，确保后续买种子时金币已入账（对齐源站 farmHarvested -> sellAllFruits）
+    if (harvestedCount > 0 && CONFIG.farm.autoSell) {
+      await this.daily.sellAllFruits().catch((e) => this.log(`收获后出售失败: ${e.message}`, 'WARN'));
     }
 
     // 2. 批量铲除枯萎地块
@@ -266,11 +280,11 @@ export class FarmScheduler {
 
     if (CONFIG.farm.autoFertilize && plantedIds.length > 0) {
       await this.guard.waitAction();
-      const fert = await this.actions.fertilize(plantedIds).catch((e) => {
+      const fertTypes = await this.actions.fertilize(plantedIds).catch((e) => {
         this.log(`[农田] 批量施肥跳过: ${e.message}`, 'WARN');
-        return null;
+        return 0;
       });
-      if (fert) opCount += plantedIds.length;
+      if (fertTypes > 0) opCount += plantedIds.length * fertTypes;
     }
 
     // 4. 批量浇水 / 除草 / 除虫 / 清理青蛙
@@ -424,7 +438,10 @@ export class FarmScheduler {
       if (CONFIG.farm.autoAcceptFriends || CONFIG.farm.helpFriends || CONFIG.farm.stealFriends) {
         if (isNight || now >= this.nextFriendAt) {
           if (ranAnyCategory) await this.guard.waitCategoryGap();
-          await this.friends.runRoutine(true);
+          const friendRes = await this.friends.runRoutine(true);
+          if (friendRes?.totalSteal > 0 && CONFIG.farm.autoSell) {
+            await this.daily.sellAllFruits().catch((e) => this.log(`偷菜后出售失败: ${e.message}`, 'WARN'));
+          }
           ranAnyCategory = true;
           this.nextFriendAt = Date.now() + randBetween(120_000, 180_000);
         }
