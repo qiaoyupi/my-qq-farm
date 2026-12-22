@@ -5,6 +5,7 @@ import { FriendActions } from './friendActions.js';
 import { RanchActions } from './ranchActions.js';
 import { PetActions } from './petActions.js';
 import { TravelActions } from './travelActions.js';
+import { QingMeiActions } from './qingmeiActions.js';
 
 export class FarmScheduler {
   constructor({ client, actions, guard, notify }) {
@@ -13,6 +14,7 @@ export class FarmScheduler {
     this.guard = guard;
     this.notify = notify;
     this.daily = new DailyActions(client, guard, (m, lvl) => this.log(m, lvl));
+    this.qingmei = new QingMeiActions(client, guard, (m, lvl) => this.log(m, lvl));
     this.ranch = new RanchActions(client, guard, (m, lvl) => this.log(m, lvl));
     this.pets = new PetActions(client, guard, (m, lvl) => this.log(m, lvl));
     this.travel = new TravelActions(client, guard, (m, lvl) => this.log(m, lvl));
@@ -28,6 +30,15 @@ export class FarmScheduler {
     this.logSeq = 0;
     this.nightCategoryIdx = 0;
     this.nextNightCategoryAt = 0;
+
+    this.client.onKickout = (reason) => {
+      this.guard.circuitOpen = true;
+      this.state = 'CIRCUIT_OPEN';
+      this.nextWakeAt = 0;
+      if (this.timer) clearTimeout(this.timer);
+      this.client.close();
+      this.notify(`【QQ农场熔断】账号被踢下线，请重新抓包更新 code。原因: ${reason}`).catch(() => {});
+    };
   }
 
   log(msg, level = 'INFO') {
@@ -142,45 +153,69 @@ export class FarmScheduler {
     for (const land of lands) {
       if (CONFIG.farm.autoHarvest && land.isMature) {
         await this.guard.waitAction();
-        await this.actions.harvest(land.id);
-        land.isMature = false;
-        land.isWithered = true;
-        opCount++;
-        mutated = true;
+        try {
+          await this.actions.harvest(land.id);
+          land.isMature = false;
+          land.isWithered = true;
+          opCount++;
+          mutated = true;
+        } catch (e) {
+          this.log(`[农田] 地块 #${land.id} 收获跳过: ${e.message}`, 'WARN');
+        }
       }
       if (CONFIG.farm.autoClear && land.isWithered) {
         await this.guard.waitAction();
-        await this.actions.clear(land.id);
-        land.isWithered = false;
-        land.isEmpty = true;
-        opCount++;
-        mutated = true;
+        try {
+          await this.actions.clear(land.id);
+          land.isWithered = false;
+          land.isEmpty = true;
+          opCount++;
+          mutated = true;
+        } catch (e) {
+          this.log(`[农田] 地块 #${land.id} 铲除跳过: ${e.message}`, 'WARN');
+        }
       }
       if (land.isEmpty) emptyCount++;
     }
 
     let chosenSeedId = 0;
+    const exhaustedSeedIds = new Set();
     if (CONFIG.farm.autoPlant && emptyCount > 0) {
-      chosenSeedId = await this.actions.resolveSeedToPlant(emptyCount);
+      chosenSeedId = await this.actions.resolveSeedToPlant(emptyCount, exhaustedSeedIds);
     }
 
     let frogHandled = false;
+    let remainingEmpty = emptyCount;
     for (const land of lands) {
       if (CONFIG.farm.autoPlant && land.isEmpty) {
         await this.guard.waitAction();
-        await this.actions.plantBestSeed(land.id, chosenSeedId);
-        land.isEmpty = false;
-        opCount++;
-        mutated = true;
-        if (CONFIG.farm.autoFertilize) {
-          await this.guard.waitAction();
-          const fert = await this.actions.fertilize(land.id);
-          if (fert) opCount++;
+        try {
+          chosenSeedId = await this.actions.plantBestSeed(
+            land.id,
+            chosenSeedId,
+            remainingEmpty,
+            exhaustedSeedIds
+          );
+          land.isEmpty = false;
+          remainingEmpty = Math.max(0, remainingEmpty - 1);
+          opCount++;
+          mutated = true;
+          if (CONFIG.farm.autoFertilize) {
+            await this.guard.waitAction();
+            const fert = await this.actions.fertilize(land.id);
+            if (fert) opCount++;
+          }
+        } catch (e) {
+          // 单块地种植失败（如金币不足）仅记录告警，不中断整轮巡检、不断开长连接
+          this.log(`[农田] 地块 #${land.id} 种植跳过: ${e.message}`, 'WARN');
+          chosenSeedId = 0;
         }
       }
       if (CONFIG.farm.autoCare && (land.needsCare || (!frogHandled && socialEventIds.length > 0))) {
         await this.guard.waitAction();
-        await this.actions.care(land, frogHandled ? [] : socialEventIds);
+        await this.actions.care(land, frogHandled ? [] : socialEventIds).catch((e) => {
+          this.log(`[农田] 地块 #${land.id} 照料跳过: ${e.message}`, 'WARN');
+        });
         frogHandled = true;
         opCount++;
         mutated = true;
@@ -238,6 +273,7 @@ export class FarmScheduler {
 
         const { lands, opCount } = await this.runFarmCategory();
         await this.daily.runRoutine();
+        await this.qingmei.runRoutine();
         await this.ranch.runRoutine();
         await this.pets.runRoutine();
         await this.travel.runRoutine();
@@ -281,6 +317,7 @@ export class FarmScheduler {
           run: async () => {
             const before = this.logSeq;
             await this.daily.runRoutine();
+            await this.qingmei.runRoutine();
             return this.logSeq > before;
           },
         },
@@ -361,7 +398,7 @@ export class FarmScheduler {
       this.scheduleNext(waitMs);
     } catch (err) {
       this.log(`作业异常: ${err.message}`, 'ERROR');
-      if (this.guard.shouldTrip(err)) {
+      if (this.guard.shouldTrip(err, this.client.isConnected())) {
         this.state = 'CIRCUIT_OPEN';
         this.nextWakeAt = 0;
         this.client.close();

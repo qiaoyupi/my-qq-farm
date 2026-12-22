@@ -83,6 +83,7 @@ export class DailyActions {
       const id = Number(it.id || 0);
       const count = Number(it.count || 0);
       if (id <= 0 || count <= 0 || id === 7001 || isLocked(it)) continue; // 7001=牧草保留
+      if (CONFIG.farm.autoQingMei && id === 40017) continue; // 40017=黑布林果实留给「琼酿换万金」酿造
       if (!isFruitItemId(id)) continue;
       const payload = { id, count };
       const uid = Number(it.uid || 0);

@@ -81,18 +81,37 @@ export class RiskGuard {
     this.consecErrors = 0;
   }
 
-  shouldTrip(err) {
+  shouldTrip(err, isConnected = false) {
     const msg = String(err?.message || err || '').toLowerCase();
-    const isFatal =
-      msg.includes('unexpected server response: 400') ||
-      msg.includes('code') ||
-      msg.includes('auth') ||
-      msg.includes('limit') ||
-      msg.includes('risk') ||
-      msg.includes('kick');
 
+    // 明确的鉴权/踢下线/握手失效错误 -> 直接熔断
+    const isAuthFatal =
+      msg.includes('unexpected server response: 400') ||
+      msg.includes('auth:') ||
+      msg.includes('kickout') ||
+      msg.includes('踢下线') ||
+      msg.includes('session expired') ||
+      msg.includes('invalid code') ||
+      msg.includes('token expired');
+    if (isAuthFatal) {
+      this.consecErrors += 1;
+      this.circuitOpen = true;
+      return true;
+    }
+
+    // 业务层 RPC 报错（例如 1000019 种子不足、道具不足、目标已变更等）绝不熔断、绝不断开长连接！
+    if (msg.includes('rpc error')) {
+      return false;
+    }
+
+    // 长连接仍然存活时，普通单次异常也不主动断开连接，避免浪费一次性 code
+    if (isConnected) {
+      return false;
+    }
+
+    // 仅在连接已断开且连续重连失败达到上限时才熔断
     this.consecErrors += 1;
-    if (isFatal || this.consecErrors >= this.cfg.maxConsecErrors) {
+    if (this.consecErrors >= this.cfg.maxConsecErrors) {
       this.circuitOpen = true;
       return true;
     }

@@ -1,0 +1,38 @@
+[
+  {
+    "animal_id": 60002,
+    "name": "鸭",
+    "shine_item_id": 67002,
+    "shine_name": "闪耀鸭幼崽",
+    "layer": 1,
+    "required_level": 3,
+    "voucher_cost": 1080
+  },
+  {
+    "animal_id": 60003,
+    "name": "鹅",
+    "shine_item_id": 67003,
+    "shine_name": "闪耀鹅幼崽",
+    "layer": 2,
+    "required_level": 9,
+    "voucher_cost": 2712
+  },
+  {
+    "animal_id": 60004,
+    "name": "兔子",
+    "shine_item_id": 67004,
+    "shine_name": "闪耀兔子幼崽",
+    "layer": 2,
+    "required_level": 11,
+    "voucher_cost": 4068
+  },
+  {
+    "animal_id": 60005,
+    "name": "火鸡",
+    "shine_item_id": 67005,
+    "shine_name": "闪耀火鸡幼崽",
+    "layer": 3,
+    "required_level": 14,
+    "voucher_cost": 5640
+  }
+]

@@ -29,10 +29,12 @@ export const CONFIG = {
     autoTask: true,               // 自动领每日任务、成长任务、活跃度、图鉴奖励
     autoEmail: true,              // 每日自动一键领取邮箱奖励
     autoFreeGifts: true,          // 自动领商城免费礼包、QQ会员、月卡、每日分享
+    autoQingMei: true,            // 琼酿换万金：每日领黑布林种子 + 酿造 3 轮 + 1.5 倍结算金豆豆
 
     // 牧场 & 宠物
     autoRanch: true,              // 自动牧场（清理污物、收获、触发生产、补牧草、领牧场任务）
     autoRanchBreed: true,         // 牧场有空位时自动放养背包幼崽，不足时自动商店买幼崽补养
+    autoRanchLab: true,           // 动物培育所：26级自动解锁 + 仅用免费松果和金券培育闪耀幼崽（绝不花点券）
     autoRanchSell: true,          // 自动出售牧场产物
     autoPetCare: true,            // 自动宠物看护（领同气连枝礼包 + 自动喂狗粮）
     autoBuyDogFood: true,         // 背包没狗粮时自动用金币购买

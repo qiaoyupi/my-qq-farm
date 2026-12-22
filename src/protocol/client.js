@@ -18,6 +18,8 @@ export class FarmClient {
     this.userInfo = null;
     this.pending = new Map();
     this.hbTimer = null;
+    this.heartbeatMisses = 0;
+    this.onKickout = null;
     this.aceTimers = [];
     this.aceAntiRunning = false;
     this.lastSpeedCheckAt = 0;
@@ -199,15 +201,25 @@ export class FarmClient {
 
   startHeartbeat() {
     this.stopHeartbeat();
+    this.heartbeatMisses = 0;
     this.hbTimer = setInterval(() => {
       if (!this.isConnected()) return;
       this.call('gamepb.userpb.UserService', 'Heartbeat', {
         gid: this.gid,
         client_version: CONFIG.clientVersion,
         field_3: 0,
-      }).catch((e) => {
-        console.warn('[WS] 心跳失败:', e.message);
-      });
+      })
+        .then(() => {
+          this.heartbeatMisses = 0;
+        })
+        .catch((e) => {
+          this.heartbeatMisses += 1;
+          console.warn(`[WS] 心跳失败 (${this.heartbeatMisses}/3): ${e.message}`);
+          if (this.heartbeatMisses >= 3) {
+            console.warn('[WS] 连续 3 次心跳失败，判定为僵尸连接，主动关闭等待重连');
+            this.close();
+          }
+        });
     }, CONFIG.heartbeatIntervalMs);
   }
 
@@ -372,7 +384,11 @@ export class FarmClient {
       if (type.includes('Kickout')) {
         const Kickout = this.tryLookup('gatepb.KickoutNotify');
         const info = Kickout ? Kickout.decode(ev.body) : {};
-        console.warn(`[WS] 收到踢下线通知: ${info.reason_message || type}`);
+        const reason = info.reason_message || type;
+        console.warn(`[WS] 收到踢下线通知: ${reason}`);
+        if (typeof this.onKickout === 'function') {
+          this.onKickout(reason);
+        }
       } else if (type.includes('BasicNotify')) {
         const BasicNotify = this.tryLookup('gamepb.userpb.BasicNotify');
         if (BasicNotify && this.userInfo) {

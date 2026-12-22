@@ -5,6 +5,7 @@ import { fetchFriends } from './friendList.js';
 
 const ANIMAL_SVC = 'gamepb.animalpb.AnimalService';
 const RANCH_SVC = 'gamepb.animalpb.RanchService';
+const RANCH_LAB_SVC = 'gamepb.ranchlabpb.RanchLabService';
 const HOMESTEAD_SVC = 'gamepb.homesteadpb.HomesteadService';
 const FEED_SVC = 'gamepb.homesteadpb.FeedMachineService';
 const ITEM_SVC = 'gamepb.itempb.ItemService';
@@ -12,6 +13,9 @@ const SHOP_SVC = 'gamepb.shoppb.ShopService';
 const TASK_SVC = 'gamepb.taskpb.TaskService';
 const VISIT_SVC = 'gamepb.visitpb.VisitService';
 const FRIEND_SCAN_INTERVAL_MS = 10 * 60 * 1000;
+const LAB_FACILITY_ID = 8001001;
+const LAB_REQUIRED_LEVEL = 26;
+const LAB_PINE_CONE_COST = 1000;
 
 function loadAnimalTables() {
   const animalMap = new Map();
@@ -50,10 +54,36 @@ function loadAnimalTables() {
   } catch {
     // 配置缺失时不影响其他牧场功能
   }
-  return { animalMap, cubMap };
+  let labAnimals = [];
+  let ranchLevels = [];
+  try {
+    const labPath = path.resolve(process.cwd(), 'data', 'MCLabConfig.json');
+    const levelPath = path.resolve(process.cwd(), 'data', 'BigFarmLevel.json');
+    if (fs.existsSync(labPath)) labAnimals = JSON.parse(fs.readFileSync(labPath, 'utf-8'));
+    if (fs.existsSync(levelPath)) ranchLevels = JSON.parse(fs.readFileSync(levelPath, 'utf-8'));
+  } catch {}
+  return { animalMap, cubMap, labAnimals, ranchLevels };
 }
 
-const { animalMap, cubMap } = loadAnimalTables();
+const { animalMap, cubMap, labAnimals, ranchLevels } = loadAnimalTables();
+
+function getBagItemCount(bag, itemId) {
+  const all = [...(bag?.physical_items || []), ...(bag?.virtual_items || [])];
+  return all
+    .filter((it) => Number(it?.id || 0) === Number(itemId))
+    .reduce((sum, it) => sum + Number(it?.count || 0), 0);
+}
+
+function getRanchLevel(bag) {
+  const exp = getBagItemCount(bag, 1102);
+  let level = 1;
+  for (const row of ranchLevels) {
+    if (Number(row.exp || 0) <= exp) {
+      level = Number(row.level || level);
+    }
+  }
+  return level;
+}
 
 function shuffle(arr) {
   const list = arr.slice();
@@ -192,7 +222,12 @@ export class RanchActions {
       )
       .catch(() => null);
 
-    // 5. 自动补养（优先放养背包幼崽，空位仍不足时从牧场商店 shop_id=5 自动购买并放养）
+    // 5. 动物培育所（26 级自动解锁 + 仅消耗免费松果和牧场金券培育闪耀幼崽，绝不花点券）
+    if (CONFIG.farm.autoRanchLab && bag) {
+      ops += await this.runAnimalLab(facilities, bag);
+    }
+
+    // 6. 自动补养（优先放养背包幼崽/刚培育的闪耀幼崽，空位仍不足时从牧场商店 shop_id=5 自动购买并放养）
     if (CONFIG.farm.autoRanchBreed && bag) {
       ops += await this.breedEmptyPens(facilities, bag);
     }
@@ -203,9 +238,59 @@ export class RanchActions {
       const grassItem = physicalItems.find((it) => Number(it.id) === 7001 && !it.is_locked);
       let grassAvail = Number(grassItem?.count || 0);
 
+      // 统计所有运行中牧草机的总缺口，背包牧草不够时自动从牧场商店 (shop_id=6) 用牧场币补买
+      const feedMachines = facilities.filter((f) => f.module_type === 8 && f.state === 1 && f.feed_machine);
+      const totalGrassRoom = feedMachines.reduce(
+        (sum, f) => sum + Math.max(0, Number(f.capacity || 0) - Number(f.feed_machine.feed_count || 0)),
+        0
+      );
+
+      if (totalGrassRoom > 0 && grassAvail < totalGrassRoom) {
+        const deficit = totalGrassRoom - grassAvail;
+        try {
+          const allBagItems = [...(bag.virtual_items || []), ...physicalItems];
+          const coinItem = allBagItems.find((it) => Number(it.id) === 1007);
+          const ranchCoins = coinItem ? Number(coinItem.count || 0) : Infinity;
+          const propShop = await this.client.call(SHOP_SVC, 'ShopInfo', { shop_id: 6 });
+          const nowSec = Math.floor(Date.now() / 1000);
+          const grassGood = (propShop?.goods_list || []).find(
+            (g) =>
+              g.unlocked &&
+              Number(g.item_id) === 7001 &&
+              Number(g.item_count || 1) === 1 &&
+              (Number(g.limit_count || 0) === 0 || Number(g.bought_num || 0) < Number(g.limit_count))
+          );
+          if (grassGood) {
+            const inDiscount =
+              Number(grassGood.discount_start_time || 0) > 0 &&
+              Number(grassGood.discount_start_time) <= nowSec &&
+              nowSec < Number(grassGood.discount_end_time || 0);
+            const unitPrice = Number(inDiscount ? grassGood.discount_price : grassGood.price) || 0;
+            const limitLeft =
+              Number(grassGood.limit_count || 0) > 0
+                ? Math.max(0, Number(grassGood.limit_count) - Number(grassGood.bought_num || 0))
+                : Infinity;
+            const maxByCoin = unitPrice > 0 ? Math.floor(ranchCoins / unitPrice) : deficit;
+            const buyNum = Math.min(deficit, limitLeft, maxByCoin);
+            if (buyNum > 0) {
+              await this.guard.waitAction();
+              await this.client.call(SHOP_SVC, 'BuyGoods', {
+                goods_id: Number(grassGood.id),
+                num: buyNum,
+                price: unitPrice,
+              });
+              grassAvail += buyNum;
+              ops += 1;
+              this.log(`[牧场] 背包牧草不足，已自动购买牧草 x${buyNum}`);
+            }
+          }
+        } catch (e) {
+          this.log(`[牧场] 自动购买牧草失败: ${e.message}`, 'WARN');
+        }
+      }
+
       if (grassAvail > 0) {
-        for (const f of facilities) {
-          if (f.module_type !== 8 || f.state !== 1 || !f.feed_machine) continue;
+        for (const f of feedMachines) {
           const room = Math.max(0, Number(f.capacity || 0) - Number(f.feed_machine.feed_count || 0));
           const toAdd = Math.min(room, grassAvail);
           if (toAdd <= 0) continue;
@@ -285,6 +370,99 @@ export class RanchActions {
     if (ops > 0) {
       this.log(`[牧场] 本轮牧场巡查完成，共执行 ${ops} 次操作`);
     }
+  }
+
+  async runAnimalLab(facilities, bag) {
+    const facility = facilities.find(
+      (f) => Number(f.module_type) === 10 && Number(f.facility_id) === LAB_FACILITY_ID
+    );
+    if (!facility) return 0;
+
+    let ops = 0;
+    const ranchLevel = getRanchLevel(bag);
+    let active = Number(facility.state) === 1;
+
+    // 达到 26 级且处于可激活状态 (state=3) 时自动解锁动物培育所
+    if (!active && Number(facility.state) === 3 && ranchLevel >= LAB_REQUIRED_LEVEL) {
+      await this.guard.waitAction();
+      try {
+        await this.client.call(HOMESTEAD_SVC, 'ActivateFacility', {
+          instance_id: Number(facility.instance_id),
+        });
+        active = true;
+        ops += 1;
+        this.log('[牧场] 已自动解锁动物培育所');
+      } catch (e) {
+        this.log(`[牧场] 解锁动物培育所失败: ${e.message}`, 'WARN');
+        return ops;
+      }
+    }
+
+    if (!active) return ops;
+
+    const labReply = await this.client.call(RANCH_LAB_SVC, 'GetLabInfo', {}).catch((e) => {
+      this.log(`[牧场] 读取动物培育所状态失败: ${e.message}`, 'WARN');
+      return null;
+    });
+    const rawInfo = Array.isArray(labReply?.info) ? labReply.info[0] : null;
+    if (!rawInfo) return ops;
+
+    // 严格只使用免费松果次数（field_1=已用松果次数, field_2=松果次数上限），绝不碰点券次数 (field_3/field_4)
+    const freeTotal = Math.max(0, Number(rawInfo.field_2 || 0));
+    const freeUsed = Math.max(0, Number(rawInfo.field_1 || 0));
+    let freeRemaining = Math.max(0, freeTotal - freeUsed);
+    if (freeRemaining <= 0) return ops;
+
+    let pineCones = getBagItemCount(bag, 1008); // 松果
+    let ranchCoins = getBagItemCount(bag, 1007); // 牧场金券
+
+    const unlockedTargets = labAnimals
+      .filter((a) => Number(a.required_level || 1) <= ranchLevel && Number(a.voucher_cost || 0) > 0)
+      .sort(
+        (a, b) =>
+          Number(b.layer || 0) - Number(a.layer || 0) ||
+          Number(b.required_level || 0) - Number(a.required_level || 0) ||
+          Number(b.animal_id || 0) - Number(a.animal_id || 0)
+      );
+    if (unlockedTargets.length === 0) return ops;
+
+    while (freeRemaining > 0 && pineCones >= LAB_PINE_CONE_COST) {
+      const target = unlockedTargets.find((a) => ranchCoins >= Number(a.voucher_cost));
+      if (!target) break;
+
+      await this.guard.waitAction();
+      try {
+        const rep = await this.client.call(RANCH_LAB_SVC, 'ResearchAnimal', {
+          animal_id: Number(target.animal_id),
+        });
+        pineCones = Math.max(0, pineCones - LAB_PINE_CONE_COST);
+        ranchCoins = Math.max(0, ranchCoins - Number(target.voucher_cost));
+        if (rep?.info) {
+          const nextTotal = Math.max(0, Number(rep.info.field_2 || freeTotal));
+          const nextUsed = Math.max(0, Number(rep.info.field_1 || 0));
+          freeRemaining = Math.max(0, nextTotal - nextUsed);
+        } else {
+          freeRemaining -= 1;
+        }
+        // 将新获得的闪耀幼崽同步到当前 bag 缓存，方便后续 breedEmptyPens 直接放养
+        if (Array.isArray(rep?.items) && Array.isArray(bag.physical_items)) {
+          for (const it of rep.items) {
+            if (Number(it?.id || 0) > 0 && Number(it?.count || 0) > 0) {
+              bag.physical_items.push({ id: Number(it.id), count: Number(it.count), is_locked: false });
+            }
+          }
+        }
+        ops += 1;
+        this.log(
+          `[牧场] 动物培育所免费培育成功: ${target.shine_name} x1（消耗松果 ${LAB_PINE_CONE_COST} + 金券 ${target.voucher_cost}，本周剩余免费次数 ${freeRemaining}）`
+        );
+      } catch (e) {
+        this.log(`[牧场] 动物培育所培育跳过(${target.name}): ${e.message}`, 'WARN');
+        break;
+      }
+    }
+
+    return ops;
   }
 
   async breedEmptyPens(facilities, bag) {

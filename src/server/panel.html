@@ -72,10 +72,10 @@
     </div>
   </div>
 
-  <details class="card" id="cfgDetails" open>
+  <details class="card" id="cfgDetails">
     <summary>
       <span>自动化功能开关与风控设置</span>
-      <span class="toggle-hint" id="cfgToggleHint">收起 ▲</span>
+      <span class="toggle-hint" id="cfgToggleHint">展开 ▼</span>
     </summary>
 
     <div class="group-title">核心种收</div>
@@ -96,12 +96,14 @@
       <label class="chk"><input type="checkbox" id="cfgTask">自动领任务/活跃/图鉴</label>
       <label class="chk"><input type="checkbox" id="cfgEmail">自动领邮箱</label>
       <label class="chk"><input type="checkbox" id="cfgFreeGifts">自动领免费礼包/会员/月卡/分享</label>
+      <label class="chk"><input type="checkbox" id="cfgQingMei">琼酿换万金（领黑布林种/酿造1.5倍换金豆豆）</label>
     </div>
 
     <div class="group-title">牧场与宠物</div>
     <div>
       <label class="chk"><input type="checkbox" id="cfgRanch">自动牧场（清理/收获/生产/补草/任务）</label>
       <label class="chk"><input type="checkbox" id="cfgRanchBreed">自动买幼崽/放养补窝棚</label>
+      <label class="chk"><input type="checkbox" id="cfgRanchLab">动物培育所（仅免费松果培育闪耀幼崽）</label>
       <label class="chk"><input type="checkbox" id="cfgRanchSell">自动出售牧场产物</label>
       <label class="chk"><input type="checkbox" id="cfgPetCare">自动宠物看护（领礼包/喂狗粮）</label>
       <label class="chk"><input type="checkbox" id="cfgBuyDogFood">缺狗粮时用金币自动购买</label>
@@ -146,8 +148,8 @@
     function syncCfgToggleHint() {
       cfgToggleHintEl.textContent = cfgDetailsEl.open ? '收起 ▲' : '展开 ▼';
     }
-    if (localStorage.getItem('farm_panel_cfg_collapsed') === '1') {
-      cfgDetailsEl.open = false;
+    if (localStorage.getItem('farm_panel_cfg_collapsed') === '0') {
+      cfgDetailsEl.open = true;
     }
     syncCfgToggleHint();
     cfgDetailsEl.addEventListener('toggle', () => {
@@ -218,8 +220,10 @@
           document.getElementById('cfgTask').checked = Boolean(f.autoTask);
           document.getElementById('cfgEmail').checked = Boolean(f.autoEmail);
           document.getElementById('cfgFreeGifts').checked = Boolean(f.autoFreeGifts);
+          document.getElementById('cfgQingMei').checked = Boolean(f.autoQingMei);
           document.getElementById('cfgRanch').checked = Boolean(f.autoRanch);
           document.getElementById('cfgRanchBreed').checked = Boolean(f.autoRanchBreed);
+          document.getElementById('cfgRanchLab').checked = Boolean(f.autoRanchLab);
           document.getElementById('cfgRanchSell').checked = Boolean(f.autoRanchSell);
           document.getElementById('cfgPetCare').checked = Boolean(f.autoPetCare);
           document.getElementById('cfgBuyDogFood').checked = Boolean(f.autoBuyDogFood);
@@ -280,8 +284,10 @@
               autoTask: document.getElementById('cfgTask').checked,
               autoEmail: document.getElementById('cfgEmail').checked,
               autoFreeGifts: document.getElementById('cfgFreeGifts').checked,
+              autoQingMei: document.getElementById('cfgQingMei').checked,
               autoRanch: document.getElementById('cfgRanch').checked,
               autoRanchBreed: document.getElementById('cfgRanchBreed').checked,
+              autoRanchLab: document.getElementById('cfgRanchLab').checked,
               autoRanchSell: document.getElementById('cfgRanchSell').checked,
               autoPetCare: document.getElementById('cfgPetCare').checked,
               autoBuyDogFood: document.getElementById('cfgBuyDogFood').checked,

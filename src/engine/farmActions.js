@@ -113,21 +113,27 @@ export class FarmActions {
     });
   }
 
-  async resolveSeedToPlant(needCount = 1) {
+  async resolveSeedToPlant(needCount = 1, excludeSeedIds = new Set()) {
     const preferredSeedId = Number(CONFIG.farm.defaultSeedId || 0);
 
-    // 1. 先查背包里有没有可用种子
+    // 1. 先查背包里有没有可用种子（自动跳过已种光的种子）
     try {
       const bag = await this.client.call(ITEM_SVC, 'Bag', {});
       const items = getBagItems(bag);
-      if (preferredSeedId > 0) {
+      if (preferredSeedId > 0 && !excludeSeedIds.has(preferredSeedId)) {
         const hit = items.find(
           (it) => Number(it.id) === preferredSeedId && Number(it.count || 0) > 0 && !it.locked
         );
         if (hit) return preferredSeedId;
       } else {
         const bagSeeds = items
-          .filter((it) => Number(it.count || 0) > 0 && !it.locked && getPlantBySeedId(it.id))
+          .filter(
+            (it) =>
+              Number(it.count || 0) > 0 &&
+              !it.locked &&
+              !excludeSeedIds.has(Number(it.id)) &&
+              getPlantBySeedId(it.id)
+          )
           .sort((a, b) => Number(b.id) - Number(a.id));
         if (bagSeeds.length > 0) return Number(bagSeeds[0].id);
       }
@@ -135,12 +141,17 @@ export class FarmActions {
       // 查背包失败则直接走商店或默认种子
     }
 
-    // 2. 背包没有种子且允许自动买种时，去种子商店 (shop_id=2) 买
+    // 2. 背包没有其他可用种子且允许自动买种时，去种子商店 (shop_id=2) 买
     if (CONFIG.farm.autoBuySeed) {
       try {
         const shop = await this.client.call(SHOP_SVC, 'ShopInfo', { shop_id: 2 });
         const goodsList = (shop.goods_list || []).filter(
-          (g) => g.unlocked && Number(g.item_id || 0) > 0 && Number(g.price || 0) > 0
+          (g) =>
+            g.unlocked &&
+            !g.owned &&
+            Number(g.item_id || 0) > 0 &&
+            Number(g.price || 0) > 0 &&
+            (Number(g.limit_count || 0) === 0 || Number(g.bought_num || 0) < Number(g.limit_count))
         );
 
         let target = null;
@@ -175,18 +186,41 @@ export class FarmActions {
     return preferredSeedId > 0 ? preferredSeedId : 20001;
   }
 
-  async plantBestSeed(landId, preselectedSeedId = 0) {
-    const seedId = preselectedSeedId || (await this.resolveSeedToPlant(1));
+  async plantBestSeed(landId, preselectedSeedId = 0, remainingEmpty = 1, exhaustedSeedIds = new Set()) {
+    let seedId = preselectedSeedId || (await this.resolveSeedToPlant(remainingEmpty, exhaustedSeedIds));
     console.log(`[Action] 种植地块 #${landId} (${getSeedName(seedId)} / ID=${seedId})`);
-    return this.client.call(PLANT_SVC, 'Plant', {
-      items: [
-        {
-          seed_id: seedId,
-          land_ids: [landId],
-          auto_slave: false,
-        },
-      ],
-    });
+    try {
+      await this.client.call(PLANT_SVC, 'Plant', {
+        items: [
+          {
+            seed_id: seedId,
+            land_ids: [landId],
+            auto_slave: false,
+          },
+        ],
+      });
+      return seedId;
+    } catch (e) {
+      const msg = String(e?.message || '');
+      // 当前种子种光了 -> 记入已耗尽集合，切到背包里的下一种种子；背包全没了就自动去商店买
+      if (msg.includes('1000019') || msg.includes('不足')) {
+        exhaustedSeedIds.add(seedId);
+        console.warn(`[Action] ${getSeedName(seedId)} 已种完，切换背包其他种子或商店补买...`);
+        seedId = await this.resolveSeedToPlant(Math.max(1, remainingEmpty), exhaustedSeedIds);
+        console.log(`[Action] 重新种植地块 #${landId} (${getSeedName(seedId)} / ID=${seedId})`);
+        await this.client.call(PLANT_SVC, 'Plant', {
+          items: [
+            {
+              seed_id: seedId,
+              land_ids: [landId],
+              auto_slave: false,
+            },
+          ],
+        });
+        return seedId;
+      }
+      throw e;
+    }
   }
 
   async fertilize(landId) {
