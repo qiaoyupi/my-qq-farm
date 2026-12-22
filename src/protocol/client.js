@@ -21,6 +21,9 @@ export class FarmClient {
     this.heartbeatMisses = 0;
     this.onKickout = null;
     this.onDogSkillGiftPending = null;
+    this.onLandsChanged = null;
+    this.onFarmSocialEventsChanged = null;
+    this.onRanchFacilitiesChanged = null;
     this.aceTimers = [];
     this.aceAntiRunning = false;
     this.lastSpeedCheckAt = 0;
@@ -442,6 +445,36 @@ export class FarmClient {
           const count = Math.max(0, Number(n.count || 0));
           if (count > 0 && typeof this.onDogSkillGiftPending === 'function') {
             this.onDogSkillGiftPending(count);
+          }
+        }
+      } else if (type.includes('LandsNotify')) {
+        const LandsNotify = this.tryLookup('gamepb.plantpb.LandsNotify');
+        if (LandsNotify) {
+          const n = LandsNotify.decode(ev.body);
+          const hostGid = Number(n.host_gid || 0);
+          const lands = n.lands || [];
+          if (lands.length > 0 && (hostGid === this.gid || hostGid === 0) && typeof this.onLandsChanged === 'function') {
+            this.onLandsChanged(lands, hostGid);
+          }
+        }
+      } else if (type.includes('FarmSocialEventsNotify')) {
+        const FarmSocialEventsNotify = this.tryLookup('gamepb.plantpb.FarmSocialEventsNotify');
+        if (FarmSocialEventsNotify) {
+          const n = FarmSocialEventsNotify.decode(ev.body);
+          const hostGid = Number(n.host_gid || 0);
+          const events = n.social_events || [];
+          if ((hostGid === this.gid || hostGid === 0) && typeof this.onFarmSocialEventsChanged === 'function') {
+            this.onFarmSocialEventsChanged(events);
+          }
+        }
+      } else if (type === 'gamepb.homesteadpb.FacilitiesNotify' || type.includes('FacilitiesNotify')) {
+        const FacilitiesNotify = this.tryLookup('gamepb.homesteadpb.FacilitiesNotify');
+        if (FacilitiesNotify) {
+          const n = FacilitiesNotify.decode(ev.body);
+          const hostGid = Number(n.host_gid || 0);
+          const facilities = n.facilities || [];
+          if (hostGid > 0 && hostGid === this.gid && typeof this.onRanchFacilitiesChanged === 'function') {
+            this.onRanchFacilitiesChanged(facilities);
           }
         }
       }
