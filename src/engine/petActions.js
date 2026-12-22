@@ -48,11 +48,13 @@ export class PetActions {
       const maxProtectSec = Number(info?.max_protect_time || MAX_PROTECT_SEC);
       const targetDays = Math.max(1, Math.min(30, Number(CONFIG.farm.petTargetDays || 3)));
       const targetSec = targetDays * DAY_SEC;
+      const triggerSec = Math.floor(maxProtectSec / 3);
 
-      if (protectSec >= targetSec) return;
+      // 仅在看护剩余时间不足总容量（默认 30 天）的 1/3（即 10 天）时才补充狗粮
+      if (protectSec >= triggerSec) return;
 
       const allowance = Math.max(0, maxProtectSec - protectSec);
-      const deficit = targetSec - protectSec;
+      const deficit = Math.max(targetSec, triggerSec) - protectSec;
 
       const findBagFood = async () => {
         const bag = await this.client.call(ITEM_SVC, 'Bag', {});

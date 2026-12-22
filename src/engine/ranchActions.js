@@ -390,8 +390,15 @@ export class RanchActions {
       const grassItem = physicalItems.find((it) => Number(it.id) === 7001 && !it.is_locked);
       let grassAvail = Number(grassItem?.count || 0);
 
-      // 统计所有运行中牧草机的总缺口，背包牧草不够时自动从牧场商店 (shop_id=6) 用牧场币补买
-      const feedMachines = facilities.filter((f) => f.module_type === 8 && f.state === 1 && f.feed_machine);
+      // 仅对剩余牧草不超过容量一半的牧草机进行补充，避免每次少 1~2 棵就频繁买草/添草
+      const feedMachines = facilities.filter(
+        (f) =>
+          f.module_type === 8 &&
+          f.state === 1 &&
+          f.feed_machine &&
+          Number(f.capacity || 0) > 0 &&
+          Number(f.feed_machine.feed_count || 0) <= Number(f.capacity || 0) / 2
+      );
       const totalGrassRoom = feedMachines.reduce(
         (sum, f) => sum + Math.max(0, Number(f.capacity || 0) - Number(f.feed_machine.feed_count || 0)),
         0
