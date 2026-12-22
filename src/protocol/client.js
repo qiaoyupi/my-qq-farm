@@ -18,6 +18,11 @@ export class FarmClient {
     this.userInfo = null;
     this.pending = new Map();
     this.hbTimer = null;
+    this.stallTimer = null;
+    this.stallLastWall = 0;
+    this.stallLastMono = 0n;
+    this.stallCount = 0;
+    this.lastStallCause = '';
     this.heartbeatMisses = 0;
     this.connectedAt = 0;
     this.lastInboundAt = 0;
@@ -25,6 +30,7 @@ export class FarmClient {
     this.wasOnline = false;
     this.intentionalClose = false;
     this.serverTimeOffsetMs = 0;
+    this.businessTail = Promise.resolve();
     this.onKickout = null;
     this.onDisconnect = null;
     this.onDogSkillGiftPending = null;
@@ -102,6 +108,53 @@ export class FarmClient {
     return this.tsdk;
   }
 
+  getOldestPendingAgeMs() {
+    const now = Date.now();
+    let oldest = 0;
+    for (const entry of this.pending.values()) {
+      const age = Math.max(0, now - (entry.startedAt || now));
+      if (age > oldest) oldest = age;
+    }
+    return oldest;
+  }
+
+  isGatewayHealthy() {
+    return this.heartbeatMisses === 0 && this.getOldestPendingAgeMs() < 5000;
+  }
+
+  startStallProbe() {
+    this.stopStallProbe();
+    this.stallLastWall = Date.now();
+    this.stallLastMono = process.hrtime.bigint();
+    this.stallCount = 0;
+    this.lastStallCause = '';
+    this.stallTimer = setInterval(() => {
+      const wall = Date.now();
+      const mono = process.hrtime.bigint();
+      const wallDelta = wall - this.stallLastWall;
+      const monoDelta = Number((mono - this.stallLastMono) / 1000000n);
+      this.stallLastWall = wall;
+      this.stallLastMono = mono;
+      const skew = wallDelta - monoDelta;
+      if (skew > 2000) {
+        this.stallCount += 1;
+        this.lastStallCause = `主机挂起或时钟跳变(+${(skew / 1000).toFixed(1)}s)`;
+        console.warn(`[WS] 停顿探针: ${this.lastStallCause}`);
+      } else if (wallDelta > 65000) {
+        this.stallCount += 1;
+        this.lastStallCause = `事件循环或进程停顿(${(wallDelta / 1000).toFixed(1)}s)`;
+        console.warn(`[WS] 停顿探针: ${this.lastStallCause}`);
+      }
+    }, 60000);
+  }
+
+  stopStallProbe() {
+    if (this.stallTimer) {
+      clearInterval(this.stallTimer);
+      this.stallTimer = null;
+    }
+  }
+
   getCloseDiagnostics(socket) {
     const now = Date.now();
     const ageSec = this.connectedAt ? Math.round((now - this.connectedAt) / 1000) : 0;
@@ -111,7 +164,8 @@ export class FarmClient {
     const tcp = raw
       ? `tcp[read=${Number(raw.bytesRead) || 0},write=${Number(raw.bytesWritten) || 0}]`
       : 'tcp=n/a';
-    return `online=${ageSec}s, inbound=${inboundSec}s, hb=${hbSec}s, pending=${this.pending.size}, ${tcp}`;
+    const stall = this.stallCount > 0 ? `, stall=${this.stallCount}(${this.lastStallCause})` : '';
+    return `online=${ageSec}s, inbound=${inboundSec}s, hb=${hbSec}s, pending=${this.pending.size}, ${tcp}${stall}`;
   }
 
   async connect() {
@@ -180,7 +234,7 @@ export class FarmClient {
         this.wasOnline = false;
         this.cleanup();
         if (!intentional && settled && typeof this.onDisconnect === 'function') {
-          this.onDisconnect({ code: Number(code) || 0, reason: reasonStr, wasOnline, diagnostics: diag });
+          this.onDisconnect({ source: 'ws_close', code: Number(code) || 0, reason: reasonStr, wasOnline, diagnostics: diag });
         }
       });
 
@@ -258,8 +312,9 @@ export class FarmClient {
       }
     }
 
-    // 对齐源站 network.ts：PlayerLogin 成功后立即启动 ACE 与心跳，再同步用户设置并进入场景 1
+    // 对齐源站 network.ts：PlayerLogin 成功后立即启动 ACE、心跳与停顿探针，再同步用户设置并进入场景 1
     this.wasOnline = true;
+    this.startStallProbe();
     this.startAceRuntime();
     this.startHeartbeat();
     await this.fetchUserSettings();
@@ -330,8 +385,30 @@ export class FarmClient {
             `[WS] 心跳失败 (${this.heartbeatMisses}/5, inbound=${Math.round(inboundSilenceMs / 1000)}s): ${e.message}`
           );
           if (this.heartbeatMisses >= 5 && inboundSilenceMs > 30000) {
-            console.warn('[WS] 连续 5 次心跳失败且超过 30 秒无入站数据，判定为僵尸连接并断开');
-            this.close();
+            const diag = this.getCloseDiagnostics(this.ws);
+            console.warn(`[WS] 连续 5 次心跳失败且超过 30 秒无入站数据，判定为僵尸连接并断开 (${diag})`);
+            const wasOnline = this.wasOnline;
+            this.intentionalClose = true;
+            this.wasOnline = false;
+            this.cleanup();
+            if (this.ws) {
+              const socket = this.ws;
+              this.ws = null;
+              try {
+                socket.terminate();
+              } catch {
+                try { socket.close(); } catch {}
+              }
+            }
+            if (typeof this.onDisconnect === 'function') {
+              this.onDisconnect({
+                source: 'heartbeat_timeout',
+                code: 0,
+                reason: '连续 5 次心跳失败且超过 30 秒无入站数据',
+                wasOnline,
+                diagnostics: diag,
+              });
+            }
           }
         });
     }, CONFIG.heartbeatIntervalMs);
@@ -393,10 +470,32 @@ export class FarmClient {
     this.aceAntiRunning = false;
   }
 
+  isCriticalMethod(serviceName, methodName) {
+    return (
+      methodName === 'Heartbeat' ||
+      methodName === 'AntiData' ||
+      methodName === 'PlayerLogin' ||
+      methodName === 'PlayerSceneLogin' ||
+      methodName === 'GetUserSettings' ||
+      serviceName === 'gamepb.acepb.AceService'
+    );
+  }
+
   async call(serviceName, methodName, payloadObj = {}, timeoutMs = 10000, typeOpts = {}) {
+    if (this.isCriticalMethod(serviceName, methodName)) {
+      return this._sendCall(serviceName, methodName, payloadObj, timeoutMs, typeOpts);
+    }
+    // 对齐源站 request-priority.ts：普通业务请求单通道串行，绝不与心跳/ACE 争抢或并发打满单条 WS
+    const run = this.businessTail.then(() =>
+      this._sendCall(serviceName, methodName, payloadObj, timeoutMs, typeOpts)
+    );
+    this.businessTail = run.then(() => {}, () => {});
+    return run;
+  }
+
+  async _sendCall(serviceName, methodName, payloadObj = {}, timeoutMs = 10000, typeOpts = {}) {
     if (!this.isConnected()) throw new Error('ws not connected');
 
-    const currentSeq = this.seq++;
     const GateMessage = this.root.lookupType('gatepb.Message');
     let bodyBytes;
     if (typeOpts.rawBody) {
@@ -407,10 +506,12 @@ export class FarmClient {
     }
 
     if (bodyBytes.length > 0) {
-      await this.ensureTsdk();
+      if (!this.tsdk?.ready) await this.ensureTsdk();
+      if (!this.isConnected()) throw new Error('ws not connected');
       bodyBytes = this.tsdk.encryptBuffer(bodyBytes);
     }
 
+    const currentSeq = this.seq++;
     const packet = GateMessage.encode(
       GateMessage.create({
         meta: {
@@ -435,6 +536,7 @@ export class FarmClient {
         resolve,
         reject,
         timer,
+        startedAt: Date.now(),
         serviceName,
         methodName,
         respType: typeOpts.respType || '',
@@ -458,7 +560,7 @@ export class FarmClient {
     }
 
     if (bodyBytes.length > 0) {
-      await this.ensureTsdk();
+      if (!this.tsdk?.ready) await this.ensureTsdk();
       bodyBytes = this.tsdk.encryptBuffer(bodyBytes);
     }
 
@@ -626,7 +728,9 @@ export class FarmClient {
 
   cleanup() {
     this.stopHeartbeat();
+    this.stopStallProbe();
     this.stopAceRuntime();
+    this.businessTail = Promise.resolve();
     this.tokens.clear();
     if (this.tsdk) {
       this.tsdk.destroy();

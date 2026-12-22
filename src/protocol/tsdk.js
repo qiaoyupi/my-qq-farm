@@ -263,10 +263,11 @@ export class TsdkRuntime {
               },
               (res) => res.resume()
             );
-            req.on('error', () => {});
+            req.on('error', (e) => this.warnOnce('tqos', `TSDK TQOS 上报失败: ${e.message}`));
             req.end(typeof report.message === 'string' ? report.message : JSON.stringify(report.message ?? {}));
             return 0;
-          } catch {
+          } catch (e) {
+            this.warnOnce('tqos', `TSDK TQOS 数据无效: ${e.message}`);
             return 0;
           }
         },

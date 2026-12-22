@@ -44,6 +44,7 @@ export class FarmScheduler {
     this.lastFarmDoneAt = 0;
     this.lastRanchDoneAt = 0;
     this.lastPushWakeAt = 0;
+    this.lastCodeRetry = { code: '', at: 0 };
 
     this.client.onKickout = (reason) => {
       this.guard.circuitOpen = true;
@@ -55,16 +56,33 @@ export class FarmScheduler {
       this.notify(`【QQ农场熔断】账号被踢下线，请重新抓包更新 code。原因: ${reason}`).catch(() => {});
     };
 
-    // 已登录会话被动断连（如 1006）：一次性 code 已被消耗，不能等下次唤醒再拿旧 code 重连触发 400
-    this.client.onDisconnect = ({ code, reason, wasOnline, diagnostics }) => {
+    // 对齐源站 worker-manager.ts shouldRetryWithStoredCode：
+    // 在线阶段被外侧拆除（ws_close / 1006）时，3 秒内先用原 code 快速重连试一次（同一 code 10 分钟内最多 1 次）；
+    // 心跳判死（heartbeat_timeout）或重试仍失败才直接熔断告警，避免像之前休眠 6~20 分钟后才重连必撞 400。
+    this.client.onDisconnect = ({ source = 'ws_close', code, reason, wasOnline, diagnostics }) => {
       if (!this.running || this.paused || this.guard.circuitOpen || !wasOnline) return;
+      const detail = `source=${source}, code=${code}${reason ? ` ${reason}` : ''} (${diagnostics})`;
+      const currentCode = String(this.client.code || '');
+      const canQuickRetry =
+        source !== 'heartbeat_timeout' &&
+        Number(code) !== 400 &&
+        Boolean(currentCode) &&
+        !(this.lastCodeRetry.code === currentCode && Date.now() - this.lastCodeRetry.at < 600_000);
+
+      if (canQuickRetry) {
+        this.lastCodeRetry = { code: currentCode, at: Date.now() };
+        this.state = 'SLEEPING';
+        this.log(`长连接被动断开（${detail}），3 秒后先用原 code 快速重连试一次`, 'WARN');
+        this.scheduleNext(3000, '断线快速重连');
+        return;
+      }
+
       this.guard.circuitOpen = true;
       this.state = 'CIRCUIT_OPEN';
       this.nextWakeAt = 0;
       this.nextWakeReason = '';
       if (this.timer) clearTimeout(this.timer);
-      const detail = `code=${code}${reason ? ` ${reason}` : ''} (${diagnostics})`;
-      this.log(`长连接被动断开（${detail}），原一次性 code 已失效，进入熔断等待新 code`, 'WARN');
+      this.log(`长连接断开（${detail}），进入熔断等待新 code`, 'WARN');
       this.notify(`【QQ农场断线】连接已断开，请重新抓包或等待 CodeHelper 同步新 code。原因: ${detail}`).catch(() => {});
     };
 
@@ -205,6 +223,7 @@ export class FarmScheduler {
   async updateCode(newCode) {
     this.log('收到新 code，重置熔断器并准备重连');
     if (this.timer) clearTimeout(this.timer);
+    this.lastCodeRetry = { code: '', at: 0 };
     this.guard.resetCircuit();
     this.client.setCode(newCode);
     this.client.close();
@@ -455,6 +474,12 @@ export class FarmScheduler {
       if (!this.client.isConnected()) {
         this.log('正在连接农场 WebSocket...');
         await this.client.connect();
+      } else if (typeof this.client.isGatewayHealthy === 'function' && !this.client.isGatewayHealthy()) {
+        // 对齐源站 worker.ts isGatewayHealthyForBusiness：心跳漏拍或有旧包卡住时让路给心跳/ACE
+        this.state = 'SLEEPING';
+        this.log('网关当前繁忙或心跳异常，本轮业务退避 15 秒让路给心跳与 ACE', 'WARN');
+        this.scheduleNext(15_000, '网关退避');
+        return;
       }
 
       // 夜间时段（如 1:00~7:00）集中把所有模块一口气处理完，然后低频休眠 20~30 分钟再唤醒；
@@ -556,6 +581,14 @@ export class FarmScheduler {
       }
       this.scheduleNext(waitMs, reason);
     } catch (err) {
+      // 若本次异常是由运行中途断连触发，且 onDisconnect / onKickout 已接管状态（熔断或 3 秒快连），不再覆盖定时器
+      if (this.guard.circuitOpen) {
+        this.state = 'CIRCUIT_OPEN';
+        return;
+      }
+      if (this.nextWakeReason === '断线快速重连') {
+        return;
+      }
       this.log(`作业异常: ${err.message}`, 'ERROR');
       if (this.guard.shouldTrip(err, this.client.isConnected())) {
         this.state = 'CIRCUIT_OPEN';
