@@ -148,8 +148,8 @@ export class FarmActions {
       const leftInorcFertTimes = hasPlant ? Number(plant?.left_inorc_fert_times || 0) : 0;
       const isMature = Boolean(l.unlocked) && hasPlant && currentPhase === PHASE_MATURE;
       const isWithered = Boolean(l.unlocked) && hasPlant && currentPhase === PHASE_DEAD;
-      const canNormalFertilize =
-        Boolean(l.unlocked) && hasPlant && !isMature && !isWithered && leftInorcFertTimes > 0;
+      const isGrowing = Boolean(l.unlocked) && hasPlant && !isMature && !isWithered;
+      const canNormalFertilize = isGrowing && leftInorcFertTimes > 0;
 
       return {
         id,
@@ -159,6 +159,7 @@ export class FarmActions {
         couldUnlock: Boolean(l.could_unlock),
         couldUpgrade: Boolean(l.could_upgrade),
         isEmpty: Boolean(l.unlocked) && !isOccupiedSlave && !hasPlant,
+        isGrowing,
         isMature,
         isWithered,
         canNormalFertilize,
@@ -166,6 +167,7 @@ export class FarmActions {
         needsWater,
         needsWeed,
         needsInsect,
+        matureAtServerMs,
         matureAtMs: matureAtServerMs > 0 ? this.toLocalMs(matureAtServerMs) : 0,
         plantName: plant?.name || '',
         raw: l,
@@ -422,16 +424,17 @@ export class FarmActions {
   }
 
   resolveFertilizerIds() {
-    const mode = String(CONFIG.farm.fertilizerMode || 'normal').toLowerCase();
+    const mode = String(CONFIG.farm.fertilizerMode || 'smart').toLowerCase();
+    if (mode === 'smart') return [1011];
     if (mode === 'both') return [1011, 1012];
     if (mode === 'organic') return [1012];
     return [Number(CONFIG.farm.fertilizerId || 1011)];
   }
 
-  async fertilize(landIds) {
+  async fertilize(landIds, explicitFertIds = null) {
     const ids = Array.isArray(landIds) ? landIds : [landIds];
     if (!ids.length) return 0;
-    const fertIds = this.resolveFertilizerIds();
+    const fertIds = Array.isArray(explicitFertIds) ? explicitFertIds : this.resolveFertilizerIds();
     let appliedTypes = 0;
 
     for (const fertilizerId of fertIds) {
@@ -458,6 +461,74 @@ export class FarmActions {
       }
     }
     return appliedTypes;
+  }
+
+  async fertilizeNormalOnly(landIds) {
+    return this.fertilize(landIds, [1011]);
+  }
+
+  // 对齐源站 farm/land-analysis.ts getFastMatureLands：筛选距离成熟 <= thresholdSec（默认 300 秒）的生长中地块
+  getFastMatureLandIds(lands, thresholdSec = Number(CONFIG.farm.fertilizerSmartSeconds || 300)) {
+    const threshold = Math.max(0, Number(thresholdSec || 0));
+    if (threshold <= 0) return [];
+    const nowMs = this.getServerNowMs();
+    const fastIds = [];
+    for (const l of lands || []) {
+      if (!l || !l.unlocked || l.isOccupiedSlave || !l.isGrowing) continue;
+      const matureMs = Number(l.matureAtServerMs || 0);
+      if (matureMs <= 0) continue;
+      const remainSec = Math.floor((matureMs - nowMs) / 1000);
+      if (remainSec >= 0 && remainSec <= threshold) {
+        fastIds.push(l.id);
+      }
+    }
+    return fastIds;
+  }
+
+  // 对齐源站 farm/api.ts fertilizeOrganicLoop：对临近成熟地块逐块循环施有机肥催熟（1000~1500ms 间隔）
+  async fertilizeOrganicLoop(landIds, delayMsOverride = null) {
+    const ids = [...new Set((landIds || []).map(Number).filter((n) => n > 0))];
+    if (!ids.length || this.isFertilizerEmpty(1012)) return 0;
+    const maxOps = Math.min(240, ids.length * 20);
+    const active = [...ids];
+    let applied = 0;
+    let cursor = 0;
+
+    while (active.length > 0 && applied < maxOps) {
+      if (applied > 0) {
+        const waitMs =
+          typeof delayMsOverride === 'number'
+            ? delayMsOverride
+            : 1000 + Math.floor(Math.random() * 501);
+        if (waitMs > 0) {
+          await new Promise((r) => setTimeout(r, waitMs));
+        }
+      }
+      const landId = active[cursor % active.length];
+      try {
+        await this.client.call(PLANT_SVC, 'Fertilize', {
+          land_ids: [landId],
+          fertilizer_id: 1012,
+        });
+        applied += 1;
+        cursor = (cursor + 1) % active.length;
+      } catch (e) {
+        const msg = String(e?.message || '');
+        if (msg.includes('1000019') || msg.includes('容器不足') || msg.includes('容器为空')) {
+          console.warn('[Action] 有机化肥容器已空，5 分钟内暂停有机催熟');
+          this.fertilizerEmptyUntil.set(1012, Date.now() + 5 * 60 * 1000);
+          break;
+        }
+        // 当前地块已成熟或无法继续施肥，移出催熟队列继续下一块
+        const idx = active.indexOf(landId);
+        if (idx >= 0) active.splice(idx, 1);
+        if (active.length > 0) cursor = cursor % active.length;
+      }
+    }
+    if (applied > 0) {
+      console.log(`[Action] 智能有机肥催熟完成（${ids.length} 块地，共施有机肥 ${applied} 次）`);
+    }
+    return applied;
   }
 
   async careBatch(waterIds = [], weedIds = [], insectIds = [], socialEventItemIds = [], fallbackLandId = 0) {

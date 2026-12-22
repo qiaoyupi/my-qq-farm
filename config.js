@@ -44,6 +44,9 @@ export const CONFIG = {
 
     // 牧场 & 宠物
     autoRanch: true,              // 自动牧场（清理污物、收获、触发生产、补牧草、领牧场任务）
+    ranchCheckMinutes: 5,         // 牧场常态兜底巡查间隔（分钟，对齐源站默认 5 分钟；有变更时 30 秒快复查）
+    ranchFeedNormalStage: 'longest',      // 普通罐头喂养策略（对齐源站默认：'longest'=最长阶段, 'all'=全部, 'none'=不喂）
+    ranchFeedOrganicStage: 'near_harvest',// 有机罐头喂养策略（对齐源站默认：'near_harvest'=成熟前10分钟冲刺, 'all'=全部, 'none'=不喂）
     autoRanchBreed: true,         // 牧场有空位时自动放养背包幼崽，不足时自动商店买幼崽补养
     autoRanchLab: true,           // 动物培育所：26级自动解锁 + 仅用免费松果和金券培育闪耀幼崽（绝不花点券）
     autoRanchSell: true,          // 自动出售牧场产物
@@ -60,12 +63,14 @@ export const CONFIG = {
     helpFriends: true,            // 帮好友浇水/除草/除虫
     stopHelpWhenExpLimit: true,   // 帮扶经验达今日上限后停止纯帮扶进门（跨日自动恢复）
     stealFriends: true,           // 偷好友成熟作物
+    friendFarmMaxPerRound: 8,     // 好友农场单轮最多拜访人数（顺序轮转）
     stealFriendRanch: true,       // 偷好友牧场产物
-    friendRanchMaxPerRound: 3,    // 好友牧场单轮最多拜访人数（对齐源站，避免久占场景 2）
+    friendRanchMaxPerRound: 8,    // 好友牧场单轮最多拜访人数（顺序轮转）
     knownFriendGids: [],          // 可选：手动补充已知 QQ 好友 GID（也会自动从最近访客记录收录到 data/known-friends.json）
 
     defaultSeedId: 0,             // 0 = 自动选当前等级可买的最高级种子；填具体 ID 则固定种该种子
-    fertilizerMode: 'both',       // 'both'=普通+有机都施, 'normal'=仅普通(1011), 'organic'=仅有机(1012)
+    fertilizerMode: 'smart',      // 'smart'=对齐源站(种后普通肥+成熟前智能有机催熟收割), 'both'=普通+有机都施, 'normal'=仅普通(1011), 'organic'=仅有机(1012)
+    fertilizerSmartSeconds: 300,  // smart 模式下，距离成熟 <= 该秒数时才循环施有机肥催熟（默认 300 秒 = 5 分钟）
     fertilizerId: 1011,           // 仅 fertilizerMode='normal' 时生效，1011=普通化肥, 1012=有机化肥
   },
 

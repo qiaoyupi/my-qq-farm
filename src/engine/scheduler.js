@@ -109,6 +109,50 @@ export class FarmScheduler {
         this.handlePushWake('ranch', `牧场资源到账(#${id})`);
       }
     };
+    this.client.onIllustratedRewardRedDot = ({ normal, premium, ranch }) => {
+      if (normal || premium) {
+        this.daily.markIllustratedPending();
+        if (CONFIG.farm.autoTask) {
+          this.handlePushWake('daily', '农场图鉴奖励红点');
+        }
+      }
+      if (ranch && this.ranch.isUnlocked() && CONFIG.farm.autoRanch) {
+        this.ranch.markBookPending();
+        this.handlePushWake('ranch', '牧场图鉴奖励红点');
+      }
+    };
+    this.client.onRanchMarketVisitChanged = ({ present }) => {
+      if (present && this.ranch.isUnlocked() && CONFIG.farm.autoRanch) {
+        this.handlePushWake('ranch', '牧场集市到访');
+      }
+    };
+    this.client.onFriendApplicationReceived = () => {
+      if (!this.running || this.paused || this.guard.circuitOpen || !CONFIG.farm.autoAcceptFriends) return;
+      this.friends.acceptApplications().catch((e) => this.log(`实时同意好友申请失败: ${e.message}`, 'WARN'));
+    };
+    this.client.onGlobalSceneUnlocked = (sceneIds) => {
+      if (sceneIds.includes(2) && CONFIG.farm.autoRanch) {
+        this.nextRanchAt = Date.now();
+        this.handlePushWake('ranch', '牧场场景已解锁');
+      }
+    };
+    this.client.onTaskInfoNotify = (taskInfo) => {
+      if (!CONFIG.farm.autoTask || !taskInfo) return;
+      const allTasks = [
+        ...(taskInfo.tasks || []),
+        ...(taskInfo.daily_tasks || []),
+        ...(taskInfo.growth_tasks || []),
+      ];
+      const hasClaimableTask = allTasks.some(
+        (t) => t && t.is_unlocked && !t.is_claimed && Number(t.total_progress || 0) > 0 && Number(t.progress || 0) >= Number(t.total_progress || 0)
+      );
+      const hasClaimableActive = (taskInfo.actives || []).some((a) =>
+        (a?.rewards || []).some((r) => Number(r?.status) === 2)
+      );
+      if (hasClaimableTask || hasClaimableActive) {
+        this.handlePushWake('daily', '任务/活跃度奖励可领');
+      }
+    };
   }
 
   handlePushWake(target, desc) {
@@ -129,6 +173,10 @@ export class FarmScheduler {
       this.nextRanchAt = now;
       this.log(`[牧场] 收到服务端推送：${desc}，立即唤醒检查`);
       this.scheduleNext(800, '牧场推送');
+    } else if (target === 'daily') {
+      this.nextDailyAt = now;
+      this.log(`[日常] 收到服务端推送：${desc}，立即唤醒检查`);
+      this.scheduleNext(800, '日常推送');
     }
   }
 
@@ -401,8 +449,68 @@ export class FarmScheduler {
     if (mutated) {
       await this.guard.waitAction();
       allLands = await this.actions.fetchLands();
-      lands = allLands.filter((l) => l.unlocked);
-      this.lastLandCount = lands.length;
+      lands = allLands.filter((l) => l.unlocked && !l.isOccupiedSlave);
+      this.lastLandCount = allLands.filter((l) => l.unlocked).length;
+    }
+
+    // 5. smart 模式智能有机催熟（对齐源站 farm/ripening.ts + scheduler.ts：仅对距离成熟 <= 300 秒的地块循环施有机肥，催熟后立刻补收/卖果/多季补普通肥）
+    if (CONFIG.farm.autoFertilize && String(CONFIG.farm.fertilizerMode || 'smart').toLowerCase() === 'smart') {
+      const fastIds = this.actions.getFastMatureLandIds(lands);
+      if (fastIds.length > 0) {
+        const organicCount = await this.actions.fertilizeOrganicLoop(fastIds).catch((e) => {
+          this.log(`[农田] 智能有机催熟跳过: ${e.message}`, 'WARN');
+          return 0;
+        });
+        if (organicCount > 0) {
+          opCount += organicCount;
+          await this.guard.waitAction();
+          allLands = await this.actions.fetchLands();
+          lands = allLands.filter((l) => l.unlocked && !l.isOccupiedSlave);
+          this.lastLandCount = allLands.filter((l) => l.unlocked).length;
+
+          const newlyMature = CONFIG.farm.autoHarvest ? lands.filter((l) => l.isMature) : [];
+          if (newlyMature.length > 0) {
+            const postIds = [];
+            const postReplies = [];
+            await this.guard.waitAction();
+            try {
+              const rep = await this.actions.harvest(newlyMature.map((l) => l.id));
+              if (rep) postReplies.push(rep);
+              for (const l of newlyMature) postIds.push(l.id);
+              opCount += newlyMature.length;
+            } catch {
+              for (const l of newlyMature) {
+                await this.guard.waitAction();
+                try {
+                  const rep = await this.actions.harvest(l.id);
+                  if (rep) postReplies.push(rep);
+                  postIds.push(l.id);
+                  opCount += 1;
+                } catch {}
+              }
+            }
+            if (postIds.length > 0) {
+              if (CONFIG.farm.autoSell) {
+                await this.daily.sellAllFruits().catch((e) => this.log(`催熟收获后出售失败: ${e.message}`, 'WARN'));
+              }
+              const postClass = await this.actions.classifyHarvestedLands(postIds, postReplies);
+              if (CONFIG.farm.autoClear && postClass.removable.length > 0) {
+                await this.guard.waitAction();
+                await this.actions.clear(postClass.removable).catch(() => {});
+                opCount += postClass.removable.length;
+              }
+              if (postClass.growing.length > 0) {
+                await this.guard.waitAction();
+                await this.actions.fertilizeNormalOnly(postClass.growing).catch(() => {});
+              }
+              await this.guard.waitAction();
+              allLands = await this.actions.fetchLands();
+              lands = allLands.filter((l) => l.unlocked && !l.isOccupiedSlave);
+              this.lastLandCount = allLands.filter((l) => l.unlocked).length;
+            }
+          }
+        }
+      }
     }
 
     let earliestMatureMs = Infinity;
@@ -429,9 +537,16 @@ export class FarmScheduler {
     if (this.ranch.isUnlocked() && (CONFIG.farm.autoRanch || CONFIG.farm.stealFriendRanch)) {
       const ranchIsMature =
         Number.isFinite(this.ranch.nextActionAtMs) && this.nextRanchAt <= this.ranch.nextActionAtMs + 15_000;
+      const ranchReason = this.ranch.yielded
+        ? '牧场续跑'
+        : ranchIsMature
+          ? '牧场成熟'
+          : this.ranch.lastCycleChanged
+            ? '牧场复查'
+            : '牧场巡查';
       candidates.push({
-        at: this.nextRanchAt || now + 180_000,
-        reason: ranchIsMature ? '牧场成熟' : '牧场巡查',
+        at: this.nextRanchAt || now + 60_000,
+        reason: ranchReason,
       });
     }
 
@@ -519,20 +634,26 @@ export class FarmScheduler {
         this.nextDailyAt = Date.now() + 15 * 60 * 1000;
       }
 
-      // 3. 牧场（精准按动物成熟/生产/升级到期唤醒 + FacilitiesNotify 推送 + 15~20m 低频兜底）
+      // 3. 牧场（对齐源站 ranch/automation.ts：5 秒时间片让出 + 20 秒续跑 + 5 分钟常态兜底 + 全阶段精准到期 + 变更后 30 秒快复查）
       if (this.ranch.isUnlocked() && (CONFIG.farm.autoRanch || CONFIG.farm.stealFriendRanch)) {
         if (isNight || now >= this.nextRanchAt) {
           if (ranAnyCategory) await this.guard.waitCategoryGap();
-          await this.ranch.runRoutine(true);
+          await this.ranch.runRoutine(true, { farmDeadline: isNight ? 0 : this.nextFarmAt });
           ranAnyCategory = true;
           const afterRanch = Date.now();
           this.lastRanchDoneAt = afterRanch;
-          const pollAt = afterRanch + randBetween(15 * 60_000, 20 * 60_000);
-          const matureAt =
-            Number.isFinite(this.ranch.nextActionAtMs) && this.ranch.nextActionAtMs > afterRanch
-              ? Math.max(afterRanch + 20_000, this.ranch.nextActionAtMs + randBetween(5_000, 15_000))
+          if (this.ranch.yielded) {
+            this.nextRanchAt = afterRanch + 20_000;
+            this.log('[牧场] 本轮时间片已达上限，20 秒后继续剩余步骤');
+          } else {
+            const checkMinutes = Math.max(1, Number(CONFIG.farm.ranchCheckMinutes || 5));
+            const pollAt = afterRanch + checkMinutes * 60_000 + randBetween(0, 15_000);
+            const matureAt = Number.isFinite(this.ranch.nextActionAtMs)
+              ? Math.max(afterRanch + 20_000, this.ranch.nextActionAtMs + randBetween(3_000, 10_000))
               : Infinity;
-          this.nextRanchAt = Math.min(pollAt, matureAt);
+            const quickRecheckAt = this.ranch.lastCycleChanged ? afterRanch + 30_000 : Infinity;
+            this.nextRanchAt = Math.max(afterRanch + 20_000, Math.min(pollAt, matureAt, quickRecheckAt));
+          }
         }
       } else {
         this.nextRanchAt = Infinity;

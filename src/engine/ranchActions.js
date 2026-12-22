@@ -17,9 +17,10 @@ const ILLUSTRATED_SVC = 'gamepb.illustratedpb.IllustratedService';
 const TASK_SVC = 'gamepb.taskpb.TaskService';
 const VISIT_SVC = 'gamepb.visitpb.VisitService';
 
-const FRIEND_SCAN_INTERVAL_MS = 10 * 60 * 1000;
 const FRIEND_INVALID_COOLDOWN_MS = 30 * 60 * 1000;
-const BOOK_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+const BOOK_CHECK_INTERVAL_MS = 5 * 60 * 1000;
+const RANCH_NEAR_HARVEST_MS = 10 * 60 * 1000;
+const PATROL_SLICE_MS = 5000;
 const LAB_FACILITY_ID = 8001001;
 const LAB_REQUIRED_LEVEL = 26;
 const LAB_PINE_CONE_COST = 1000;
@@ -74,6 +75,10 @@ function loadAnimalTables() {
         husbandryType,
         cubItemId: Number(row.cub_item_id || 0),
         shineItemId: Number(row.shine_item_id || 0),
+        infantSec: Number(row.infant_sec || 0),
+        growSec: Number(row.grow_sec || 0),
+        productRoundSec: Number(row.product_round_sec || 0),
+        matureSec: Number(row.mature_sec || 0),
       };
       animalMap.set(entry.id, entry);
       if (entry.cubItemId > 0) {
@@ -117,6 +122,27 @@ function loadAnimalTables() {
 
 const { animalMap, cubMap, labAnimals, ranchLevels, ranchItemTypeMap } = loadAnimalTables();
 
+export function matchesFeedStage(animal, strategy, nowMs) {
+  const mode = String(strategy || 'all').toLowerCase();
+  if (mode === 'none' || mode === 'off') return false;
+  if (mode === 'all') return true;
+  if (mode === 'near_harvest') {
+    if (Number(animal?.stage || 0) !== 4) return false;
+    const matureAt = normalizeTimeMs(animal?.mature_ready_at_ms);
+    const remain = matureAt - nowMs;
+    return remain > 0 && remain <= RANCH_NEAR_HARVEST_MS;
+  }
+  if (mode === 'longest') {
+    const cfg = animalMap.get(Number(animal?.animal_id || 0));
+    if (!cfg) return true;
+    const durations = [0, cfg.infantSec, cfg.growSec, cfg.productRoundSec, cfg.matureSec];
+    const stage = Number(animal?.stage || 0);
+    const maxDur = Math.max(...durations);
+    return stage >= 1 && stage <= 4 && durations[stage] > 0 && durations[stage] === maxDur;
+  }
+  return true;
+}
+
 function getBagItemCount(bag, itemId) {
   const all = [...(bag?.physical_items || []), ...(bag?.virtual_items || [])];
   return all
@@ -135,15 +161,6 @@ function getRanchLevel(bag) {
   return level;
 }
 
-function shuffle(arr) {
-  const list = arr.slice();
-  for (let i = list.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [list[i], list[j]] = [list[j], list[i]];
-  }
-  return list;
-}
-
 export class RanchActions {
   constructor(client, guard, logFn = (m, lvl) => console.log(m)) {
     this.client = client;
@@ -153,6 +170,11 @@ export class RanchActions {
     this.lastFriendRanchAt = 0;
     this.lastBookCheckAt = 0;
     this.nextActionAtMs = Infinity;
+    this.lastCycleChanged = false;
+    this.nextFriendIndex = 0;
+    this.completedPhases = new Set();
+    this.yielded = false;
+    this.lastOrganicBucketSecs = 0;
     this.doneDates = new Map();
     this.friendCooldownUntil = new Map();
   }
@@ -165,25 +187,68 @@ export class RanchActions {
     this.doneDates.set(key, todayKey());
   }
 
+  markBookPending() {
+    this.lastBookCheckAt = 0;
+  }
+
+  resetCycle() {
+    this.completedPhases.clear();
+    this.yielded = false;
+  }
+
   isUnlocked() {
     return Array.isArray(this.client.unlockedSceneIds) && this.client.unlockedSceneIds.includes(2);
   }
 
-  updateNextActionAt(facilities) {
+  async refreshFacilities(fallback) {
+    const refreshed = await this.client.call(HOMESTEAD_SVC, 'AllCells', {}).catch(() => null);
+    return refreshed?.facilities || fallback;
+  }
+
+  // 对齐源站 ranch/state.ts + automation.ts：纳入全部 4 个阶段到期时间、生产中到期、升级到期、有机罐头成熟前 10 分钟窗口以及当下已可收获/可生产状态
+  updateNextActionAt(facilities, hasOrganicBucket = this.lastOrganicBucketSecs > 0) {
     const nowMs = this.client.getServerTimeMs ? this.client.getServerTimeMs() : Date.now();
+    const organicNearHarvest =
+      String(CONFIG.farm.ranchFeedOrganicStage || 'near_harvest').toLowerCase() === 'near_harvest' &&
+      Boolean(hasOrganicBucket);
     let earliest = Infinity;
+    let immediateReady = false;
+
     for (const f of facilities || []) {
       if (Number(f?.state) !== 1) continue;
       const upgEnd = normalizeTimeMs(f?.upgrade_end_time);
-      if (Number(f?.upgrade_state || 0) > 0 && upgEnd > nowMs && upgEnd < earliest) {
-        earliest = upgEnd;
+      if (Number(f?.upgrade_state || 0) > 0) {
+        if (Number(f?.upgrade_state) === 2 || (upgEnd > 0 && upgEnd <= nowMs)) {
+          immediateReady = true;
+        } else if (upgEnd > nowMs && upgEnd < earliest) {
+          earliest = upgEnd;
+        }
+      }
+      for (const s of f?.ranch?.shelves || []) {
+        if (s?.can_collect) immediateReady = true;
       }
       for (const a of f?.ranch?.animals || []) {
+        if (a?.can_harvest || a?.can_deliver) immediateReady = true;
         const matureAt = normalizeTimeMs(a?.mature_ready_at_ms);
-        const deliverAt = normalizeTimeMs(a?.delivering_until_ms);
-        if (matureAt > nowMs && matureAt < earliest) earliest = matureAt;
-        if (deliverAt > nowMs && deliverAt < earliest) earliest = deliverAt;
+        const stageTimes = [
+          normalizeTimeMs(a?.infant_ready_at_ms),
+          normalizeTimeMs(a?.grow_ready_at_ms),
+          normalizeTimeMs(a?.produce_ready_at_ms),
+          matureAt,
+          normalizeTimeMs(a?.delivering_until_ms),
+        ];
+        if (organicNearHarvest && Number(a?.stage || 0) === 4 && a?.can_feed && matureAt > nowMs) {
+          stageTimes.push(Math.max(nowMs + 1000, matureAt - RANCH_NEAR_HARVEST_MS));
+        }
+        for (const t of stageTimes) {
+          if (t > nowMs && t < earliest) earliest = t;
+        }
       }
+    }
+
+    if (immediateReady) {
+      this.nextActionAtMs = Date.now();
+      return;
     }
     this.nextActionAtMs =
       Number.isFinite(earliest) && this.client.serverTimeToLocalMs
@@ -191,31 +256,60 @@ export class RanchActions {
         : earliest;
   }
 
-  async runRoutine(force = false) {
+  async runRoutine(force = false, opts = {}) {
     if (!this.isUnlocked()) return;
     const now = Date.now();
+    const checkMs = Math.max(1, Number(CONFIG.farm.ranchCheckMinutes || 5)) * 60 * 1000;
+    const resuming = this.yielded;
     const shouldRunOwn =
       CONFIG.farm.autoRanch &&
-      (force || now >= this.nextActionAtMs || now - this.lastRunAt >= 3 * 60 * 1000);
+      (resuming || force || now >= this.nextActionAtMs || now - this.lastRunAt >= checkMs);
     const shouldStealFriends =
       CONFIG.farm.stealFriendRanch &&
-      (force || now - this.lastFriendRanchAt >= FRIEND_SCAN_INTERVAL_MS);
+      (resuming || force || now - this.lastFriendRanchAt >= checkMs);
     if (!shouldRunOwn && !shouldStealFriends) return;
+
+    if (!resuming) {
+      this.completedPhases.clear();
+    }
+    this.yielded = false;
+    this.lastCycleChanged = false;
+    const sliceMs = Number(opts?.sliceMs || PATROL_SLICE_MS);
+    const farmDeadline = Number(opts?.farmDeadline || 0);
+    const sliceStart = Date.now();
+    const shouldYield = () => {
+      const t = Date.now();
+      if (sliceMs > 0 && t - sliceStart >= sliceMs) return true;
+      if (farmDeadline > 0 && t >= farmDeadline) return true;
+      return false;
+    };
 
     let entered = false;
     try {
       const sceneReply = await this.client.switchScene(2);
       entered = true;
 
-      if (shouldRunOwn) {
+      if (shouldRunOwn && !this.completedPhases.has('own_done')) {
         this.lastRunAt = now;
-        await this.runOwnRanch(sceneReply);
+        const ownOps = await this.runOwnRanch(sceneReply, shouldYield);
+        if (ownOps > 0) this.lastCycleChanged = true;
+        if (this.yielded) return;
+        this.completedPhases.add('own_done');
       }
 
-      if (shouldStealFriends) {
+      if (shouldStealFriends && !this.completedPhases.has('friends_done')) {
+        if (this.completedPhases.has('own_done') && shouldYield()) {
+          this.yielded = true;
+          return;
+        }
         this.lastFriendRanchAt = now;
-        await this.stealFriendsRanch();
+        const friendChanged = await this.stealFriendsRanch(shouldYield);
+        if (friendChanged) this.lastCycleChanged = true;
+        if (this.yielded) return;
+        this.completedPhases.add('friends_done');
       }
+
+      this.completedPhases.clear();
     } catch (e) {
       this.log(`[牧场] 巡查异常: ${e.message}`, 'WARN');
     } finally {
@@ -228,7 +322,7 @@ export class RanchActions {
     }
   }
 
-  async runOwnRanch(sceneReply) {
+  async runOwnRanch(sceneReply, shouldYield = () => false) {
     let cells = null;
     if (sceneReply?.big_farm_scene_ext_data?.length) {
       const SceneData = this.client.tryLookup('gamepb.ranchpb.SceneData');
@@ -242,128 +336,94 @@ export class RanchActions {
 
     let facilities = cells?.facilities || [];
     let ops = 0;
-
-    // 1. 清理牧场污物/蚊虫
-    const dirtyRanchIds = facilities
-      .filter((f) => f.ranch && (f.ranch.hazards?.length || 0) > 0)
-      .map((f) => Number(f.instance_id));
-    if (dirtyRanchIds.length > 0) {
-      await this.guard.waitAction();
-      await this.client
-        .call(RANCH_SVC, 'CleanAllRanch', {
-          host_gid: this.client.gid || 0,
-          ranch_inst_ids: dirtyRanchIds,
-        })
-        .catch(() => {});
-      ops += dirtyRanchIds.length;
-      this.log(`[牧场] 已清理 ${dirtyRanchIds.length} 个栏舍污物`);
-    }
-
-    // 2. 一键收获成熟动物和货架产物
-    const hasHarvestable = facilities.some(
-      (f) =>
-        f.ranch &&
-        ((f.ranch.animals || []).some((a) => a.can_harvest) ||
-          (f.ranch.shelves || []).some((s) => s.can_collect))
-    );
-    if (hasHarvestable) {
-      await this.guard.waitAction();
-      await this.client.call(ANIMAL_SVC, 'HarvestRanch', { op: 1 }).catch(() => {});
-      ops += 1;
-      this.log('[牧场] 已执行一键收获');
-
-      // 收获后刷新一次设施状态，立即感知刚腾出来的空窝/空棚
-      const refreshed = await this.client.call(HOMESTEAD_SVC, 'AllCells', {}).catch(() => null);
-      if (refreshed?.facilities) {
-        facilities = refreshed.facilities;
+    let phasesRan = 0;
+    const checkYield = () => {
+      if (phasesRan > 0 && shouldYield()) {
+        this.yielded = true;
+        this.updateNextActionAt(facilities);
+        return true;
       }
-    }
+      return false;
+    };
 
-    // 3. 触发可生产动物生产
-    const hasProducible = facilities.some(
-      (f) => f.ranch && (f.ranch.animals || []).some((a) => a.can_deliver)
-    );
-    if (hasProducible) {
-      await this.guard.waitAction();
-      await this.client
-        .call(ANIMAL_SVC, 'TriggerProduce', {
-          host_gid: this.client.gid || 0,
-          targets: [],
-        })
-        .catch(() => {});
-      ops += 1;
-      this.log('[牧场] 已触发动物生产');
-    }
-
-    // 4. 自动激活待解锁窝/棚 + 完成已到期的建筑升级（不主动花钱发起新升级）
-    const facOps = await this.activateShedsAndCompleteUpgrades(facilities);
-    if (facOps > 0) {
-      ops += facOps;
-      const refreshed = await this.client.call(HOMESTEAD_SVC, 'AllCells', {}).catch(() => null);
-      if (refreshed?.facilities) {
-        facilities = refreshed.facilities;
+    // 阶段 1：清理污物 + 收获 + 触发生产
+    if (!this.completedPhases.has('clean_harvest')) {
+      const dirtyRanchIds = facilities
+        .filter((f) => f.ranch && (f.ranch.hazards?.length || 0) > 0)
+        .map((f) => Number(f.instance_id));
+      if (dirtyRanchIds.length > 0) {
+        await this.guard.waitAction();
+        await this.client
+          .call(RANCH_SVC, 'CleanAllRanch', {
+            host_gid: this.client.gid || 0,
+            ranch_inst_ids: dirtyRanchIds,
+          })
+          .catch(() => {});
+        ops += dirtyRanchIds.length;
+        this.log(`[牧场] 已清理 ${dirtyRanchIds.length} 个栏舍污物`);
       }
-    }
 
-    // 5. 每日牧场免费福利 & 每日分享（各送 5 个 1 小时普通罐头，放进背包后再充入罐头桶）
-    if (!this.isDoneToday('ranch_benefit')) {
-      ops += await this.claimDailyBenefit();
-    }
-    if (!this.isDoneToday('ranch_share')) {
-      ops += await this.claimDailyShare();
-    }
+      const hasHarvestable = facilities.some(
+        (f) =>
+          f.ranch &&
+          ((f.ranch.animals || []).some((a) => a.can_harvest) ||
+            (f.ranch.shelves || []).some((s) => s.can_collect))
+      );
+      if (hasHarvestable) {
+        await this.guard.waitAction();
+        await this.client.call(ANIMAL_SVC, 'HarvestRanch', { op: 1 }).catch(() => {});
+        ops += 1;
+        this.log('[牧场] 已执行一键收获');
 
-    // 6. 读取牧场背包（供动物培育所、自动补养、开罐头、补牧草、卖产物共用）
-    const bag = await this.client
-      .call(
-        ITEM_SVC,
-        'GetBag',
-        { global_scene_id: 2 },
-        10000,
-        {
-          reqType: 'gamepb.ranchpb.GetBagRequest',
-          respType: 'gamepb.ranchpb.GetBagReply',
+        const refreshed = await this.client.call(HOMESTEAD_SVC, 'AllCells', {}).catch(() => null);
+        if (refreshed?.facilities) {
+          facilities = refreshed.facilities;
         }
-      )
-      .catch(() => null);
-
-    // 6.5 先出售牧场产物换取金券（保留松果 1008、粑粑 7002 和锁定物品），确保后续培育所和买幼崽立刻有金券可用
-    let activeBag = bag;
-    if (CONFIG.farm.autoRanchSell && activeBag) {
-      const sold = await this.sellRanchProducts(activeBag);
-      if (sold > 0) {
-        ops += sold;
-        const freshBag = await this.client
-          .call(
-            ITEM_SVC,
-            'GetBag',
-            { global_scene_id: 2 },
-            10000,
-            {
-              reqType: 'gamepb.ranchpb.GetBagRequest',
-              respType: 'gamepb.ranchpb.GetBagReply',
-            }
-          )
-          .catch(() => null);
-        if (freshBag) activeBag = freshBag;
       }
+
+      const hasProducible = facilities.some(
+        (f) => f.ranch && (f.ranch.animals || []).some((a) => a.can_deliver)
+      );
+      if (hasProducible) {
+        await this.guard.waitAction();
+        await this.client
+          .call(ANIMAL_SVC, 'TriggerProduce', {
+            host_gid: this.client.gid || 0,
+            targets: [],
+          })
+          .catch(() => {});
+        ops += 1;
+        this.log('[牧场] 已触发动物生产');
+        facilities = await this.refreshFacilities(facilities);
+      }
+      this.completedPhases.add('clean_harvest');
+      phasesRan += 1;
+      if (checkYield()) return ops;
     }
 
-    // 7. 动物培育所（26 级自动解锁 + 仅消耗免费松果和牧场金券培育闪耀幼崽，绝不花点券）
-    if (CONFIG.farm.autoRanchLab && activeBag) {
-      ops += await this.runAnimalLab(facilities, activeBag);
+    // 阶段 2：激活新窝/棚 + 升级收尾 + 每日福利与分享
+    if (!this.completedPhases.has('facilities_welfare')) {
+      const facOps = await this.activateShedsAndCompleteUpgrades(facilities);
+      if (facOps > 0) {
+        ops += facOps;
+        const refreshed = await this.client.call(HOMESTEAD_SVC, 'AllCells', {}).catch(() => null);
+        if (refreshed?.facilities) {
+          facilities = refreshed.facilities;
+        }
+      }
+      if (!this.isDoneToday('ranch_benefit')) {
+        ops += await this.claimDailyBenefit();
+      }
+      if (!this.isDoneToday('ranch_share')) {
+        ops += await this.claimDailyShare();
+      }
+      this.completedPhases.add('facilities_welfare');
+      phasesRan += 1;
+      if (checkYield()) return ops;
     }
 
-    // 7.5 牧场集市：仅用粑粑 (7002) 兑换有机化肥（绝不消耗松果 1008）
-    if (activeBag) {
-      ops += await this.exchangePoopInMarket(activeBag);
-    }
-
-    // 8. 牧场装扮（自动放上空缺的闪耀成体吃光环 + 领取待领闪耀礼包 + 开启背包闪耀礼包）
-    const decorOps = await this.runDecor();
-    if (decorOps > 0) {
-      ops += decorOps;
-      const freshBag = await this.client
+    const fetchRanchBag = () =>
+      this.client
         .call(
           ITEM_SVC,
           'GetBag',
@@ -375,149 +435,219 @@ export class RanchActions {
           }
         )
         .catch(() => null);
-      if (freshBag) activeBag = freshBag;
-    }
-    if (activeBag) {
-      ops += await this.openShineGifts(activeBag);
+
+    let activeBag = null;
+    const needBag =
+      !this.completedPhases.has('sell_lab_market') ||
+      !this.completedPhases.has('decor_breed_cans_grass');
+    if (needBag) {
+      activeBag = await fetchRanchBag();
     }
 
-    // 9. 自动补养（优先放养背包幼崽/刚培育的闪耀幼崽，空位仍不足时从牧场商店 shop_id=5 自动购买并放养）
-    if (CONFIG.farm.autoRanchBreed && activeBag) {
-      const breedOps = await this.breedEmptyPens(facilities, activeBag);
-      if (breedOps > 0) {
-        ops += breedOps;
-        // 放养后刷新一次设施，让后续喂罐头能立刻加速新放养的动物
-        const refreshed = await this.client.call(HOMESTEAD_SVC, 'AllCells', {}).catch(() => null);
-        if (refreshed?.facilities) {
-          facilities = refreshed.facilities;
+    // 阶段 3：出售产物 + 动物培育所 + 集市粑粑换有机肥
+    if (!this.completedPhases.has('sell_lab_market')) {
+      if (CONFIG.farm.autoRanchSell && activeBag) {
+        const sold = await this.sellRanchProducts(activeBag);
+        if (sold > 0) {
+          ops += sold;
+          const freshBag = await fetchRanchBag();
+          if (freshBag) activeBag = freshBag;
         }
       }
+      if (CONFIG.farm.autoRanchLab && activeBag) {
+        ops += await this.runAnimalLab(facilities, activeBag);
+      }
+      if (activeBag) {
+        ops += await this.exchangePoopInMarket(activeBag);
+      }
+      this.completedPhases.add('sell_lab_market');
+      phasesRan += 1;
+      if (checkYield()) return ops;
     }
 
-    // 10. 自动开罐头入桶 + 喂普通/有机罐头加速生长
-    if (activeBag) {
-      ops += await this.fillAndFeedCans(facilities, activeBag);
-    }
+    // 阶段 4：装扮 + 补养 + 喂罐头（含喂后补收补产）+ 补牧草
+    if (!this.completedPhases.has('decor_breed_cans_grass')) {
+      const decorOps = await this.runDecor();
+      if (decorOps > 0) {
+        ops += decorOps;
+        const freshBag = await fetchRanchBag();
+        if (freshBag) activeBag = freshBag;
+      }
+      if (activeBag) {
+        ops += await this.openShineGifts(activeBag);
+      }
 
-    // 11. 自动往牧草机补充牧草 (item_id=7001)
-    if (activeBag) {
-      const physicalItems = activeBag.physical_items || [];
-      const grassItem = physicalItems.find((it) => Number(it.id) === 7001 && !it.is_locked);
-      let grassAvail = Number(grassItem?.count || 0);
-
-      // 仅对剩余牧草不超过容量一半的牧草机进行补充，避免每次少 1~2 棵就频繁买草/添草
-      const feedMachines = facilities.filter(
-        (f) =>
-          f.module_type === 8 &&
-          f.state === 1 &&
-          f.feed_machine &&
-          Number(f.capacity || 0) > 0 &&
-          Number(f.feed_machine.feed_count || 0) <= Number(f.capacity || 0) / 2
-      );
-      const totalGrassRoom = feedMachines.reduce(
-        (sum, f) => sum + Math.max(0, Number(f.capacity || 0) - Number(f.feed_machine.feed_count || 0)),
-        0
-      );
-
-      if (totalGrassRoom > 0 && grassAvail < totalGrassRoom) {
-        const deficit = totalGrassRoom - grassAvail;
-        try {
-          const allBagItems = [...(activeBag.virtual_items || []), ...physicalItems];
-          const coinItem = allBagItems.find((it) => Number(it.id) === 1007);
-          const ranchCoins = coinItem ? Number(coinItem.count || 0) : Infinity;
-          const propShop = await this.client.call(SHOP_SVC, 'ShopInfo', { shop_id: 6 });
-          const nowSec = this.client.getServerTimeSec ? this.client.getServerTimeSec() : Math.floor(Date.now() / 1000);
-          const grassGood = (propShop?.goods_list || []).find(
-            (g) =>
-              g.unlocked &&
-              Number(g.item_id) === 7001 &&
-              Number(g.item_count || 1) === 1 &&
-              (Number(g.limit_count || 0) === 0 || Number(g.bought_num || 0) < Number(g.limit_count))
-          );
-          if (grassGood) {
-            const inDiscount =
-              Number(grassGood.discount_start_time || 0) > 0 &&
-              Number(grassGood.discount_start_time) <= nowSec &&
-              nowSec < Number(grassGood.discount_end_time || 0);
-            const unitPrice = Number(inDiscount ? grassGood.discount_price : grassGood.price) || 0;
-            const limitLeft =
-              Number(grassGood.limit_count || 0) > 0
-                ? Math.max(0, Number(grassGood.limit_count) - Number(grassGood.bought_num || 0))
-                : Infinity;
-            const maxByCoin = unitPrice > 0 ? Math.floor(ranchCoins / unitPrice) : deficit;
-            const buyNum = Math.min(deficit, limitLeft, maxByCoin);
-            if (buyNum > 0) {
-              await this.guard.waitAction();
-              await this.client.call(SHOP_SVC, 'BuyGoods', {
-                goods_id: Number(grassGood.id),
-                num: buyNum,
-                price: unitPrice,
-              });
-              grassAvail += buyNum;
-              ops += 1;
-              this.log(`[牧场] 背包牧草不足，已自动购买牧草 x${buyNum}`);
-            }
+      if (CONFIG.farm.autoRanchBreed && activeBag) {
+        const breedOps = await this.breedEmptyPens(facilities, activeBag);
+        if (breedOps > 0) {
+          ops += breedOps;
+          const refreshed = await this.client.call(HOMESTEAD_SVC, 'AllCells', {}).catch(() => null);
+          if (refreshed?.facilities) {
+            facilities = refreshed.facilities;
           }
-        } catch (e) {
-          this.log(`[牧场] 自动购买牧草失败: ${e.message}`, 'WARN');
         }
       }
 
-      if (grassAvail > 0) {
-        for (const f of feedMachines) {
-          const room = Math.max(0, Number(f.capacity || 0) - Number(f.feed_machine.feed_count || 0));
-          const toAdd = Math.min(room, grassAvail);
-          if (toAdd <= 0) continue;
+      if (activeBag) {
+        const feedOps = await this.fillAndFeedCans(facilities, activeBag);
+        if (feedOps > 0) {
+          ops += feedOps;
+          facilities = await this.refreshFacilities(facilities);
+          const postFeedHarvestable = facilities.some(
+            (f) =>
+              f.ranch &&
+              ((f.ranch.animals || []).some((a) => a.can_harvest) ||
+                (f.ranch.shelves || []).some((s) => s.can_collect))
+          );
+          if (postFeedHarvestable) {
+            await this.guard.waitAction();
+            await this.client.call(ANIMAL_SVC, 'HarvestRanch', { op: 1 }).catch(() => {});
+            ops += 1;
+            this.log('[牧场] 喂罐头后动物已成熟，已立即补收');
+            facilities = await this.refreshFacilities(facilities);
+          }
+          const postFeedProducible = facilities.some(
+            (f) => f.ranch && (f.ranch.animals || []).some((a) => a.can_deliver)
+          );
+          if (postFeedProducible) {
+            await this.guard.waitAction();
+            await this.client
+              .call(ANIMAL_SVC, 'TriggerProduce', {
+                host_gid: this.client.gid || 0,
+                targets: [],
+              })
+              .catch(() => {});
+            ops += 1;
+            this.log('[牧场] 喂罐头后动物可生产，已立即触发生产');
+            facilities = await this.refreshFacilities(facilities);
+          }
+        }
+      }
+
+      if (activeBag) {
+        const physicalItems = activeBag.physical_items || [];
+        const grassItem = physicalItems.find((it) => Number(it.id) === 7001 && !it.is_locked);
+        let grassAvail = Number(grassItem?.count || 0);
+
+        const feedMachines = facilities.filter(
+          (f) =>
+            f.module_type === 8 &&
+            f.state === 1 &&
+            f.feed_machine &&
+            Number(f.capacity || 0) > 0 &&
+            Number(f.feed_machine.feed_count || 0) <= Number(f.capacity || 0) / 2
+        );
+        const totalGrassRoom = feedMachines.reduce(
+          (sum, f) => sum + Math.max(0, Number(f.capacity || 0) - Number(f.feed_machine.feed_count || 0)),
+          0
+        );
+
+        if (totalGrassRoom > 0 && grassAvail < totalGrassRoom) {
+          const deficit = totalGrassRoom - grassAvail;
+          try {
+            const allBagItems = [...(activeBag.virtual_items || []), ...physicalItems];
+            const coinItem = allBagItems.find((it) => Number(it.id) === 1007);
+            const ranchCoins = coinItem ? Number(coinItem.count || 0) : Infinity;
+            const propShop = await this.client.call(SHOP_SVC, 'ShopInfo', { shop_id: 6 });
+            const nowSec = this.client.getServerTimeSec ? this.client.getServerTimeSec() : Math.floor(Date.now() / 1000);
+            const grassGood = (propShop?.goods_list || []).find(
+              (g) =>
+                g.unlocked &&
+                Number(g.item_id) === 7001 &&
+                Number(g.item_count || 1) === 1 &&
+                (Number(g.limit_count || 0) === 0 || Number(g.bought_num || 0) < Number(g.limit_count))
+            );
+            if (grassGood) {
+              const inDiscount =
+                Number(grassGood.discount_start_time || 0) > 0 &&
+                Number(grassGood.discount_start_time) <= nowSec &&
+                nowSec < Number(grassGood.discount_end_time || 0);
+              const unitPrice = Number(inDiscount ? grassGood.discount_price : grassGood.price) || 0;
+              const limitLeft =
+                Number(grassGood.limit_count || 0) > 0
+                  ? Math.max(0, Number(grassGood.limit_count) - Number(grassGood.bought_num || 0))
+                  : Infinity;
+              const maxByCoin = unitPrice > 0 ? Math.floor(ranchCoins / unitPrice) : deficit;
+              const buyNum = Math.min(deficit, limitLeft, maxByCoin);
+              if (buyNum > 0) {
+                await this.guard.waitAction();
+                await this.client.call(SHOP_SVC, 'BuyGoods', {
+                  goods_id: Number(grassGood.id),
+                  num: buyNum,
+                  price: unitPrice,
+                });
+                grassAvail += buyNum;
+                ops += 1;
+                this.log(`[牧场] 背包牧草不足，已自动购买牧草 x${buyNum}`);
+              }
+            }
+          } catch (e) {
+            this.log(`[牧场] 自动购买牧草失败: ${e.message}`, 'WARN');
+          }
+        }
+
+        if (grassAvail > 0) {
+          for (const f of feedMachines) {
+            const room = Math.max(0, Number(f.capacity || 0) - Number(f.feed_machine.feed_count || 0));
+            const toAdd = Math.min(room, grassAvail);
+            if (toAdd <= 0) continue;
+            await this.guard.waitAction();
+            await this.client
+              .call(FEED_SVC, 'AddFeed', {
+                instance_id: Number(f.instance_id),
+                add_count: toAdd,
+                use_gold: false,
+              })
+              .catch(() => {});
+            grassAvail -= toAdd;
+            ops += 1;
+            this.log(`[牧场] 已向牧草机补充牧草 x${toAdd}`);
+          }
+        }
+      }
+      this.completedPhases.add('decor_breed_cans_grass');
+      phasesRan += 1;
+      if (checkYield()) return ops;
+    }
+
+    // 阶段 5：牧场图鉴奖励（5 分钟周期 + 红点推送即时触发）与牧场任务
+    if (!this.completedPhases.has('book_tasks')) {
+      if (Date.now() - this.lastBookCheckAt >= BOOK_CHECK_INTERVAL_MS) {
+        this.lastBookCheckAt = Date.now();
+        ops += await this.claimIllustratedRewards();
+      }
+
+      const taskReply = await this.client.call(TASK_SVC, 'TaskInfo', { global_scene_id: 2 }).catch(() => null);
+      const ranchTasks = [
+        ...(taskReply?.task_info?.tasks || []),
+        ...(taskReply?.task_info?.daily_tasks || []),
+        ...(taskReply?.task_info?.growth_tasks || []),
+      ];
+      const seen = new Set();
+      for (const t of ranchTasks) {
+        const id = Number(t?.id || 0);
+        const total = Number(t?.total_progress || 0);
+        const prog = Number(t?.progress || 0);
+        if (id <= 0 || seen.has(id)) continue;
+        seen.add(id);
+        if (t.is_unlocked && !t.is_claimed && total > 0 && prog >= total) {
           await this.guard.waitAction();
           await this.client
-            .call(FEED_SVC, 'AddFeed', {
-              instance_id: Number(f.instance_id),
-              add_count: toAdd,
-              use_gold: false,
-            })
+            .call(TASK_SVC, 'ClaimTaskReward', { id, do_shared: Number(t.share_multiple || 0) > 1 })
             .catch(() => {});
-          grassAvail -= toAdd;
           ops += 1;
-          this.log(`[牧场] 已向牧草机补充牧草 x${toAdd}`);
+          this.log(`[牧场] 已领取牧场任务: ${t.desc || `#${id}`}`);
         }
       }
-
-    }
-
-    // 12. 牧场图鉴奖励（每 30 分钟检查一次：普通图鉴 101 / 闪耀图鉴 102 / 巨大重量分档位）
-    if (Date.now() - this.lastBookCheckAt >= BOOK_CHECK_INTERVAL_MS) {
-      this.lastBookCheckAt = Date.now();
-      ops += await this.claimIllustratedRewards();
-    }
-
-    // 13. 领取牧场任务奖励
-    const taskReply = await this.client.call(TASK_SVC, 'TaskInfo', { global_scene_id: 2 }).catch(() => null);
-    const ranchTasks = [
-      ...(taskReply?.task_info?.tasks || []),
-      ...(taskReply?.task_info?.daily_tasks || []),
-      ...(taskReply?.task_info?.growth_tasks || []),
-    ];
-    const seen = new Set();
-    for (const t of ranchTasks) {
-      const id = Number(t?.id || 0);
-      const total = Number(t?.total_progress || 0);
-      const prog = Number(t?.progress || 0);
-      if (id <= 0 || seen.has(id)) continue;
-      seen.add(id);
-      if (t.is_unlocked && !t.is_claimed && total > 0 && prog >= total) {
-        await this.guard.waitAction();
-        await this.client
-          .call(TASK_SVC, 'ClaimTaskReward', { id, do_shared: Number(t.share_multiple || 0) > 1 })
-          .catch(() => {});
-        ops += 1;
-        this.log(`[牧场] 已领取牧场任务: ${t.desc || `#${id}`}`);
-      }
+      this.completedPhases.add('book_tasks');
+      phasesRan += 1;
     }
 
     this.updateNextActionAt(facilities);
     if (ops > 0) {
       this.log(`[牧场] 本轮牧场巡查完成，共执行 ${ops} 次操作`);
     }
+    return ops;
   }
 
   async activateShedsAndCompleteUpgrades(facilities) {
@@ -818,6 +948,8 @@ export class RanchActions {
       }
     }
 
+    this.lastOrganicBucketSecs = organicBucketSecs;
+
     // 2) 收集当前可喂养的动物
     const feedable = [];
     for (const f of facilities) {
@@ -829,15 +961,20 @@ export class RanchActions {
           ranch_inst_id: ranchInstId,
           animal_inst_id: Number(a.animal_inst_id || 0),
           limited_can_used: Boolean(a.limited_can_used),
+          raw: a,
         });
       }
     }
     if (feedable.length === 0) return ops;
 
-    // 3) 喂普通罐头 (bucket_type=2)，只喂本轮尚未用过普通罐头的动物
+    const nowMs = this.client.getServerTimeMs ? this.client.getServerTimeMs() : Date.now();
+    const normalStage = CONFIG.farm.ranchFeedNormalStage || 'longest';
+    const organicStage = CONFIG.farm.ranchFeedOrganicStage || 'near_harvest';
+
+    // 3) 喂普通罐头 (bucket_type=2)：对齐源站默认仅在最长阶段喂本轮未用过普通罐头的动物
     if (normalBucketSecs > 0) {
       const targets = feedable
-        .filter((a) => !a.limited_can_used)
+        .filter((a) => !a.limited_can_used && matchesFeedStage(a.raw, normalStage, nowMs))
         .map(({ ranch_inst_id, animal_inst_id }) => ({ ranch_inst_id, animal_inst_id }));
       if (targets.length > 0) {
         await this.guard.waitAction();
@@ -849,12 +986,11 @@ export class RanchActions {
       }
     }
 
-    // 4) 喂有机罐头 (bucket_type=1)
+    // 4) 喂有机罐头 (bucket_type=1)：对齐源站默认仅在成熟前 10 分钟冲刺阶段喂有机罐头
     if (organicBucketSecs > 0) {
-      const targets = feedable.map(({ ranch_inst_id, animal_inst_id }) => ({
-        ranch_inst_id,
-        animal_inst_id,
-      }));
+      const targets = feedable
+        .filter((a) => matchesFeedStage(a.raw, organicStage, nowMs))
+        .map(({ ranch_inst_id, animal_inst_id }) => ({ ranch_inst_id, animal_inst_id }));
       if (targets.length > 0) {
         await this.guard.waitAction();
         try {
@@ -1262,38 +1398,59 @@ export class RanchActions {
     return ops;
   }
 
-  async stealFriendsRanch() {
+  async stealFriendsRanch(shouldYield = () => false) {
     const allFriends = await fetchFriends(this.client, 2, this.log).catch(() => []);
-    if (!allFriends.length) return;
+    if (!allFriends.length) return false;
 
     const now = Date.now();
-    const eligible = allFriends.filter((f) => {
-      const gid = Number(f.gid || 0);
-      if (gid <= 0) return false;
-      const until = this.friendCooldownUntil.get(gid) || 0;
-      if (until > now) return false;
-      if (until > 0) this.friendCooldownUntil.delete(gid);
-      return true;
-    });
-    if (!eligible.length) return;
+    const eligible = allFriends
+      .filter((f) => {
+        const gid = Number(f.gid || 0);
+        if (gid <= 0) return false;
+        const until = this.friendCooldownUntil.get(gid) || 0;
+        if (until > now) return false;
+        if (until > 0) this.friendCooldownUntil.delete(gid);
+        return true;
+      })
+      .sort((a, b) => Number(a.gid || 0) - Number(b.gid || 0));
+    if (!eligible.length) return false;
 
-    const hasStatusSummary = eligible.some((f) => Boolean(f.big_farm_status));
-    const targets = hasStatusSummary
-      ? eligible.filter(
-          (f) =>
-            f.big_farm_status?.can_steal ||
-            Number(f.big_farm_status?.steal_lot_count || 0) > 0 ||
-            f.big_farm_status?.can_help ||
-            f.big_farm_status?.has_hazard
-        )
-      : eligible;
-    if (!targets.length) return;
+    const len = eligible.length;
+    const start = ((this.nextFriendIndex % len) + len) % len;
+    const rotated = [...eligible.slice(start), ...eligible.slice(0, start)];
 
-    const maxPerRound = Math.max(1, Number(CONFIG.farm.friendRanchMaxPerRound || 3));
-    const batch = shuffle(targets).slice(0, maxPerRound);
+    const hasStatusSummary = rotated.some((f) => Boolean(f.big_farm_status));
+    const isActionable = (f) =>
+      Boolean(
+        f.big_farm_status?.can_steal ||
+          Number(f.big_farm_status?.steal_lot_count || 0) > 0 ||
+          f.big_farm_status?.can_midwife ||
+          Number(f.big_farm_status?.midwife_count || 0) > 0 ||
+          f.big_farm_status?.can_help ||
+          f.big_farm_status?.has_hazard
+      );
+
+    const maxPerRound = Math.max(1, Number(CONFIG.farm.friendRanchMaxPerRound || 8));
+    let batch;
+    if (hasStatusSummary) {
+      const actionable = rotated.filter(isActionable);
+      if (!this.isDoneToday('ranch_stroke_exhausted') && actionable.length < maxPerRound) {
+        const rest = rotated.filter((f) => !isActionable(f));
+        batch = [...actionable, ...rest].slice(0, maxPerRound);
+      } else {
+        batch = actionable.slice(0, maxPerRound);
+      }
+    } else {
+      batch = rotated.slice(0, maxPerRound);
+    }
+    if (!batch.length) return false;
 
     const summary = { visited: 0, stolen: 0, cleaned: 0, produced: 0, stroked: 0 };
     for (const f of batch) {
+      if (summary.visited > 0 && shouldYield()) {
+        this.yielded = true;
+        break;
+      }
       const gid = Number(f.gid);
       summary.visited++;
       const res = await this.visitOneFriendRanch(gid);
@@ -1302,6 +1459,7 @@ export class RanchActions {
       if (res.produced) summary.produced++;
       summary.stroked += res.stroked;
     }
+    this.nextFriendIndex = (start + Math.max(1, summary.visited)) % len;
 
     const parts = [];
     if (summary.stolen) parts.push(`偷取 ${summary.stolen} 家`);
@@ -1310,7 +1468,9 @@ export class RanchActions {
     if (summary.stroked) parts.push(`抚摸巨大动物 ${summary.stroked} 次`);
     if (parts.length > 0) {
       this.log(`[好友牧场] 巡查 ${summary.visited} 家完成: ${parts.join('，')}`);
+      return true;
     }
+    return false;
   }
 
   async visitOneFriendRanch(gid) {

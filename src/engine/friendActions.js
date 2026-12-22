@@ -23,15 +23,6 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function shuffle(arr) {
-  const list = arr.slice();
-  for (let i = list.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [list[i], list[j]] = [list[j], list[i]];
-  }
-  return list;
-}
-
 export class FriendActions {
   constructor(client, guard, logFn = (m) => console.log(m)) {
     this.client = client;
@@ -41,6 +32,7 @@ export class FriendActions {
     this.lastResetDate = todayKey();
     this.operationLimits = new Map();
     this.canGetHelpExp = true;
+    this.nextFriendIndex = 0;
   }
 
   checkDailyReset() {
@@ -152,11 +144,22 @@ export class FriendActions {
 
     if (!candidates.length) return { visited: 0, totalHelp: 0, totalSteal: 0 };
 
+    // 按 GID 稳定排序并顺序轮转，优先偷菜再帮扶，单轮最多拜访 friendFarmMaxPerRound（默认 8）家
+    candidates.sort((a, b) => Number(a.friend.gid || 0) - Number(b.friend.gid || 0));
+    const len = candidates.length;
+    const start = ((this.nextFriendIndex % len) + len) % len;
+    const rotated = [...candidates.slice(start), ...candidates.slice(0, start)];
+    rotated.sort((a, b) => (b.canSteal ? 1 : 0) - (a.canSteal ? 1 : 0));
+
+    const maxPerRound = Math.max(1, Number(CONFIG.farm.friendFarmMaxPerRound || 8));
+    const batch = rotated.slice(0, maxPerRound);
+    this.nextFriendIndex = (start + batch.length) % len;
+
     let visited = 0;
     let totalHelp = 0;
     let totalSteal = 0;
 
-    for (const item of shuffle(candidates)) {
+    for (const item of batch) {
       if (!item.canSteal && !this.isHelpAllowed()) continue;
       const gid = Number(item.friend.gid);
       const res = await this.visitOneFriend(gid);

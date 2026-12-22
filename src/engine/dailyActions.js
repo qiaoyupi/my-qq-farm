@@ -21,6 +21,7 @@ const GOLD_BEAN_COLLECTION_GOODS_ID = 1047;
 const GOLD_BEAN_COLLECTION_GIFT_ITEM_ID = 101619;
 const RARE_SHOP_ID = 8;
 const PERIODIC_CHECK_MS = 30 * 60 * 1000;
+const ILLUSTRATED_CHECK_MS = 5 * 60 * 1000;
 
 let cachedSolarConfig = null;
 function loadSolarConfig() {
@@ -77,6 +78,10 @@ export class DailyActions {
 
   markDoneToday(key) {
     this.doneDates.set(key, todayKey());
+  }
+
+  markIllustratedPending() {
+    this.lastIllustratedCheckAt = 0;
   }
 
   async runRoutine() {
@@ -311,7 +316,7 @@ export class DailyActions {
       }
     }
 
-    if (Date.now() - this.lastIllustratedCheckAt >= PERIODIC_CHECK_MS) {
+    if (Date.now() - this.lastIllustratedCheckAt >= ILLUSTRATED_CHECK_MS) {
       this.lastIllustratedCheckAt = Date.now();
       for (const type of [1, 2]) {
         try {

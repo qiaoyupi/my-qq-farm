@@ -38,6 +38,11 @@ export class FarmClient {
     this.onFarmSocialEventsChanged = null;
     this.onRanchFacilitiesChanged = null;
     this.onRanchMarketStockReady = null;
+    this.onIllustratedRewardRedDot = null;
+    this.onRanchMarketVisitChanged = null;
+    this.onFriendApplicationReceived = null;
+    this.onGlobalSceneUnlocked = null;
+    this.onTaskInfoNotify = null;
     this.aceTimers = [];
     this.aceAntiRunning = false;
     this.lastSpeedCheckAt = 0;
@@ -718,6 +723,70 @@ export class FarmClient {
           const facilities = n.facilities || [];
           if (hostGid > 0 && hostGid === this.gid && typeof this.onRanchFacilitiesChanged === 'function') {
             this.onRanchFacilitiesChanged(facilities);
+          }
+        }
+      } else if (type.includes('IllustratedRewardRedDotNotifyV2')) {
+        const Notify = this.tryLookup('gamepb.illustratedpb.IllustratedRewardRedDotNotifyV2');
+        if (Notify) {
+          const n = Notify.decode(ev.body);
+          const payload = {
+            normal: Boolean(n.normal_reward_available),
+            premium: Boolean(n.premium_reward_available),
+            ranch: Boolean(n.ranch_reward_available),
+          };
+          if ((payload.normal || payload.premium || payload.ranch) && typeof this.onIllustratedRewardRedDot === 'function') {
+            this.onIllustratedRewardRedDot(payload);
+          }
+        }
+      } else if (type.includes('RotationShopNotify')) {
+        const Notify =
+          this.tryLookup('gamepb.ranchpb.RotationShopNotify') ||
+          this.tryLookup('gamepb.shoppb.RotationShopNotify');
+        if (Notify) {
+          const n = Notify.decode(ev.body);
+          const ranchMarket = (n.shops || []).find((s) => Number(s?.shop_id || 0) === 7);
+          if (ranchMarket && typeof this.onRanchMarketVisitChanged === 'function') {
+            this.onRanchMarketVisitChanged({
+              shopId: 7,
+              present: Boolean(ranchMarket.present),
+              periodDay: Number(ranchMarket.period_day || 0),
+              roundIndex: Number(ranchMarket.round_index || 0),
+            });
+          }
+        }
+      } else if (type.includes('FriendApplicationReceivedNotify')) {
+        const Notify = this.tryLookup('gamepb.friendpb.FriendApplicationReceivedNotify');
+        if (Notify) {
+          const n = Notify.decode(ev.body);
+          const apps = n.applications || [];
+          if (apps.length > 0 && typeof this.onFriendApplicationReceived === 'function') {
+            this.onFriendApplicationReceived(apps);
+          }
+        }
+      } else if (type.includes('GlobalSceneUnlockNotify')) {
+        const Notify = this.tryLookup('gamepb.globalscenepb.GlobalSceneUnlockNotify');
+        if (Notify) {
+          const n = Notify.decode(ev.body);
+          const incoming = (n.unlocked_scenes || []).map(Number).filter((id) => id > 0);
+          if (incoming.length > 0) {
+            const prev = new Set(Array.isArray(this.unlockedSceneIds) ? this.unlockedSceneIds : [1]);
+            const newlyUnlocked = incoming.filter((id) => !prev.has(id));
+            for (const id of incoming) prev.add(id);
+            this.unlockedSceneIds = [...prev].sort((a, b) => a - b);
+            if (newlyUnlocked.length > 0) {
+              console.log(`[WS] 场景动态解锁: ${newlyUnlocked.join(', ')}`);
+              if (typeof this.onGlobalSceneUnlocked === 'function') {
+                this.onGlobalSceneUnlocked(newlyUnlocked);
+              }
+            }
+          }
+        }
+      } else if (type.includes('TaskInfoNotify')) {
+        const Notify = this.tryLookup('gamepb.taskpb.TaskInfoNotify');
+        if (Notify) {
+          const n = Notify.decode(ev.body);
+          if (n.task_info && typeof this.onTaskInfoNotify === 'function') {
+            this.onTaskInfoNotify(n.task_info);
           }
         }
       }
