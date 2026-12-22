@@ -29,6 +29,7 @@ message InteractRecordsReply {
     repeated InteractRecord records = 1;
 }
 
+// --- 获取互动信息 ---
 message InteractInfo {
     int64 visitor_gid = 1;
     string nick = 2;
@@ -47,6 +48,7 @@ message GetInteractInfoReply {
     int64 server_time = 2;
 }
 
+// --- 获取互动摘要 ---
 message InteractSummary {
     int64 total_water = 1;
     int64 total_insecticide = 2;
@@ -62,6 +64,7 @@ message GetInteractSummaryReply {
     InteractSummary summary = 1;
 }
 
+// --- 关闭互动弹窗 ---
 message DismissInteractPopupRequest {}
 
 message DismissInteractPopupReply {}

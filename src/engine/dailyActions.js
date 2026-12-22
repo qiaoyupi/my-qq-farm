@@ -54,6 +54,7 @@ export class DailyActions {
     this.guard = guard;
     this.log = logFn;
     this.doneDates = new Map();
+    this.lastIllustratedCheckAt = 0;
     this.lastSolarCheckAt = 0;
     this.lastMysteryCheckAt = 0;
     this.lastRareShopCheckAt = 0;
@@ -249,7 +250,8 @@ export class DailyActions {
       }
     }
 
-    if (!this.isDoneToday('illustrated')) {
+    if (Date.now() - this.lastIllustratedCheckAt >= PERIODIC_CHECK_MS) {
+      this.lastIllustratedCheckAt = Date.now();
       for (const type of [1, 2]) {
         try {
           await this.client.call(ILLUSTRATED_SVC, 'ClaimAllRewardsV2', { type });
@@ -257,7 +259,6 @@ export class DailyActions {
           // 无可领图鉴奖励时静默
         }
       }
-      this.markDoneToday('illustrated');
     }
 
     return claimed;
@@ -476,6 +477,9 @@ export class DailyActions {
     await this.guard.waitAction();
     await this.client.sendNoReply(MYSTERY_SVC, 'Buy', { npc_id: Number(npc.npc_id) });
     this.lastMysteryBoughtKey = visitKey;
+    if (this.client.userInfo) {
+      this.client.userInfo.gold = Math.max(0, gold - totalCost);
+    }
     this.log(`[神秘商人] 已用金币(${totalCost})购买物品#${npc.reward_item_id} x${rewardCount}`);
     return 1;
   }
@@ -509,6 +513,9 @@ export class DailyActions {
           count,
         });
         gold = Math.max(0, gold - unitPrice * count);
+        if (this.client.userInfo) {
+          this.client.userInfo.gold = gold;
+        }
         bought += count;
         this.log(`[稀有商店] 已用金币购买 ${getSeedName(Number(g.item_id))} x${count}`);
       } catch (e) {

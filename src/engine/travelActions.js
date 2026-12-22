@@ -482,27 +482,32 @@ export class TravelActions {
       if (chosenDog || !withdrew) break;
     }
 
-    if (!chosenDog) {
-      // 如果收回了守护犬但最终没出发，立刻恢复守护位
+    const restoreGuardDog = async () => {
       if (withdrawnDogId && !guardDogId) {
         await this.guard.waitAction();
         await this.client.call(DOG_SVC, 'DeployDog', { dog_id: num(withdrawnDogId) }).catch(() => {});
+        guardDogId = withdrawnDogId;
       }
+    };
+
+    if (!chosenDog) {
+      // 如果收回了守护犬但最终没出发，立刻恢复守护位
+      await restoreGuardDog();
       return;
     }
 
     // 2. 选食物（没库存且允许金币购买时买 1 份）
     let food = this.pickFood(data, catalog);
     if (!food) {
-      if (withdrawnDogId && !guardDogId) {
-        await this.guard.waitAction();
-        await this.client.call(DOG_SVC, 'DeployDog', { dog_id: num(withdrawnDogId) }).catch(() => {});
-      }
+      await restoreGuardDog();
       return;
     }
 
     if (food.owned <= 0) {
-      if (!CONFIG.farm.travelBuyFoodGold || !food.goodsId || food.currencyId !== '1001') return;
+      if (!CONFIG.farm.travelBuyFoodGold || !food.goodsId || food.currencyId !== '1001') {
+        await restoreGuardDog();
+        return;
+      }
       await this.guard.waitAction();
       try {
         await this.client.call(
@@ -521,9 +526,7 @@ export class TravelActions {
         data = (await this.fetchTravelInfo()) || data;
       } catch (e) {
         this.log(`[宠物旅行] 购买行囊食物失败: ${e.message}`, 'WARN');
-        if (withdrawnDogId && !guardDogId) {
-          await this.client.call(DOG_SVC, 'DeployDog', { dog_id: num(withdrawnDogId) }).catch(() => {});
-        }
+        await restoreGuardDog();
         return;
       }
     }
@@ -561,9 +564,7 @@ export class TravelActions {
         }
       } else {
         this.log(`[宠物旅行] 出发失败: ${e.message}`, 'WARN');
-        if (withdrawnDogId && !guardDogId) {
-          await this.client.call(DOG_SVC, 'DeployDog', { dog_id: num(withdrawnDogId) }).catch(() => {});
-        }
+        await restoreGuardDog();
         return;
       }
     }

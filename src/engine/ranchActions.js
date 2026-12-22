@@ -28,6 +28,7 @@ const RANCH_SHARE_DOC_ID = 2101;
 const DECOR_LIMIT = 3;
 const RANCH_MARKET_SHOP_ID = 7;
 const POOP_ITEM_ID = 7002; // 牧场粑粑（仅用于在集市兑换有机化肥）
+const SHINE_GIFT_ITEM_ID = 300001; // 闪耀礼包
 const PINE_CONE_ITEM_ID = 1008; // 松果（全部保留给动物培育所，绝不卖出、绝不在集市花掉）
 const POOP_EXCHANGE_REWARDS = [80012, 80011]; // 优先 4 小时有机化肥，其次 1 小时有机化肥
 
@@ -288,22 +289,63 @@ export class RanchActions {
       )
       .catch(() => null);
 
+    // 6.5 先出售牧场产物换取金券（保留松果 1008、粑粑 7002 和锁定物品），确保后续培育所和买幼崽立刻有金券可用
+    let activeBag = bag;
+    if (CONFIG.farm.autoRanchSell && activeBag) {
+      const sold = await this.sellRanchProducts(activeBag);
+      if (sold > 0) {
+        ops += sold;
+        const freshBag = await this.client
+          .call(
+            ITEM_SVC,
+            'GetBag',
+            { global_scene_id: 2 },
+            10000,
+            {
+              reqType: 'gamepb.ranchpb.GetBagRequest',
+              respType: 'gamepb.ranchpb.GetBagReply',
+            }
+          )
+          .catch(() => null);
+        if (freshBag) activeBag = freshBag;
+      }
+    }
+
     // 7. 动物培育所（26 级自动解锁 + 仅消耗免费松果和牧场金券培育闪耀幼崽，绝不花点券）
-    if (CONFIG.farm.autoRanchLab && bag) {
-      ops += await this.runAnimalLab(facilities, bag);
+    if (CONFIG.farm.autoRanchLab && activeBag) {
+      ops += await this.runAnimalLab(facilities, activeBag);
     }
 
     // 7.5 牧场集市：仅用粑粑 (7002) 兑换有机化肥（绝不消耗松果 1008）
-    if (bag) {
-      ops += await this.exchangePoopInMarket(bag);
+    if (activeBag) {
+      ops += await this.exchangePoopInMarket(activeBag);
     }
 
-    // 8. 牧场装扮（自动放上空缺的闪耀成体吃光环 + 领取待领闪耀礼包）
-    ops += await this.runDecor();
+    // 8. 牧场装扮（自动放上空缺的闪耀成体吃光环 + 领取待领闪耀礼包 + 开启背包闪耀礼包）
+    const decorOps = await this.runDecor();
+    if (decorOps > 0) {
+      ops += decorOps;
+      const freshBag = await this.client
+        .call(
+          ITEM_SVC,
+          'GetBag',
+          { global_scene_id: 2 },
+          10000,
+          {
+            reqType: 'gamepb.ranchpb.GetBagRequest',
+            respType: 'gamepb.ranchpb.GetBagReply',
+          }
+        )
+        .catch(() => null);
+      if (freshBag) activeBag = freshBag;
+    }
+    if (activeBag) {
+      ops += await this.openShineGifts(activeBag);
+    }
 
     // 9. 自动补养（优先放养背包幼崽/刚培育的闪耀幼崽，空位仍不足时从牧场商店 shop_id=5 自动购买并放养）
-    if (CONFIG.farm.autoRanchBreed && bag) {
-      const breedOps = await this.breedEmptyPens(facilities, bag);
+    if (CONFIG.farm.autoRanchBreed && activeBag) {
+      const breedOps = await this.breedEmptyPens(facilities, activeBag);
       if (breedOps > 0) {
         ops += breedOps;
         // 放养后刷新一次设施，让后续喂罐头能立刻加速新放养的动物
@@ -315,13 +357,13 @@ export class RanchActions {
     }
 
     // 10. 自动开罐头入桶 + 喂普通/有机罐头加速生长
-    if (bag) {
-      ops += await this.fillAndFeedCans(facilities, bag);
+    if (activeBag) {
+      ops += await this.fillAndFeedCans(facilities, activeBag);
     }
 
-    // 11. 自动往牧草机补充牧草 (item_id=7001) & 出售牧场产物
-    if (bag) {
-      const physicalItems = bag.physical_items || [];
+    // 11. 自动往牧草机补充牧草 (item_id=7001)
+    if (activeBag) {
+      const physicalItems = activeBag.physical_items || [];
       const grassItem = physicalItems.find((it) => Number(it.id) === 7001 && !it.is_locked);
       let grassAvail = Number(grassItem?.count || 0);
 
@@ -335,7 +377,7 @@ export class RanchActions {
       if (totalGrassRoom > 0 && grassAvail < totalGrassRoom) {
         const deficit = totalGrassRoom - grassAvail;
         try {
-          const allBagItems = [...(bag.virtual_items || []), ...physicalItems];
+          const allBagItems = [...(activeBag.virtual_items || []), ...physicalItems];
           const coinItem = allBagItems.find((it) => Number(it.id) === 1007);
           const ranchCoins = coinItem ? Number(coinItem.count || 0) : Infinity;
           const propShop = await this.client.call(SHOP_SVC, 'ShopInfo', { shop_id: 6 });
@@ -395,41 +437,6 @@ export class RanchActions {
         }
       }
 
-      if (CONFIG.farm.autoRanchSell) {
-        const toSell = physicalItems
-          .filter(
-            (it) =>
-              !it.is_locked &&
-              Number(it.id) !== PINE_CONE_ITEM_ID &&
-              Number(it.id) !== POOP_ITEM_ID &&
-              Number(it.count || 0) > 0 &&
-              it.item_detail?.ranch_product &&
-              (it.show?.sells?.length || 0) > 0
-          )
-          .map((it) => ({
-            id: Number(it.id),
-            uid: Number(it.uid || 0),
-            count: Number(it.count),
-          }));
-
-        if (toSell.length > 0) {
-          await this.guard.waitAction();
-          await this.client
-            .call(
-              ITEM_SVC,
-              'Sell',
-              { items: toSell },
-              10000,
-              {
-                reqType: 'gamepb.ranchpb.SellRequest',
-                respType: 'gamepb.ranchpb.SellReply',
-              }
-            )
-            .catch(() => {});
-          ops += toSell.length;
-          this.log(`[牧场] 已自动出售 ${toSell.length} 组牧场产物`);
-        }
-      }
     }
 
     // 12. 牧场图鉴奖励（每 30 分钟检查一次：普通图鉴 101 / 闪耀图鉴 102 / 巨大重量分档位）
@@ -580,9 +587,49 @@ export class RanchActions {
       this.markDoneToday('ranch_share');
       this.log('[牧场] 已领取牧场每日分享奖励（罐头 x5）');
       return 1;
+    } catch (e) {
+      const msg = String(e?.message || '');
+      // 仅非网络瞬时异常才标记今日完成，避免超时锁死一整天
+      if (!/timeout|not connected|connection closed/i.test(msg)) {
+        this.markDoneToday('ranch_share');
+      }
+      return 0;
+    }
+  }
+
+  async sellRanchProducts(bag) {
+    const toSell = (bag?.physical_items || [])
+      .filter(
+        (it) =>
+          !it.is_locked &&
+          Number(it.id) !== PINE_CONE_ITEM_ID &&
+          Number(it.id) !== POOP_ITEM_ID &&
+          Number(it.count || 0) > 0 &&
+          it.item_detail?.ranch_product &&
+          (it.show?.sells?.length || 0) > 0
+      )
+      .map((it) => ({
+        id: Number(it.id),
+        uid: Number(it.uid || 0),
+        count: Number(it.count),
+      }));
+    if (toSell.length === 0) return 0;
+
+    await this.guard.waitAction();
+    try {
+      await this.client.call(
+        ITEM_SVC,
+        'Sell',
+        { items: toSell },
+        10000,
+        {
+          reqType: 'gamepb.ranchpb.SellRequest',
+          respType: 'gamepb.ranchpb.SellReply',
+        }
+      );
+      this.log(`[牧场] 已自动出售 ${toSell.length} 组牧场产物`);
+      return toSell.length;
     } catch {
-      // 今日已领取或入口不可用时静默标记今日完成
-      this.markDoneToday('ranch_share');
       return 0;
     }
   }
@@ -642,6 +689,42 @@ export class RanchActions {
       }
     } catch {
       // 尚未解锁装扮功能时静默跳过
+    }
+    return ops;
+  }
+
+  async openShineGifts(bag) {
+    const gifts = (bag?.physical_items || []).filter(
+      (it) => !it.is_locked && Number(it.id) === SHINE_GIFT_ITEM_ID && Number(it.count || 0) > 0
+    );
+    if (gifts.length === 0) return 0;
+
+    let ops = 0;
+    for (const it of gifts) {
+      const count = Number(it.count || 0);
+      await this.guard.waitAction();
+      try {
+        await this.client.call(
+          ITEM_SVC,
+          'Use',
+          {
+            item: {
+              id: SHINE_GIFT_ITEM_ID,
+              uid: Number(it.uid || 0),
+              count,
+            },
+          },
+          10000,
+          {
+            reqType: 'gamepb.itempb.UseRequest',
+            respType: 'gamepb.itempb.UseReply',
+          }
+        );
+        ops += count;
+        this.log(`[牧场] 已自动开启背包闪耀礼包 x${count}`);
+      } catch (e) {
+        this.log(`[牧场] 开启闪耀礼包跳过: ${e.message}`, 'WARN');
+      }
     }
     return ops;
   }
