@@ -73,6 +73,11 @@ export class FarmScheduler {
         this.handlePushWake('ranch', '牧场设施变化');
       }
     };
+    this.client.onRanchMarketStockReady = ({ id }) => {
+      if (this.ranch.isUnlocked() && CONFIG.farm.autoRanch) {
+        this.handlePushWake('ranch', `牧场资源到账(#${id})`);
+      }
+    };
   }
 
   handlePushWake(target, desc) {
@@ -201,8 +206,8 @@ export class FarmScheduler {
     const socialEventIds = (allLands.socialEvents || [])
       .map((e) => Number(e.item_id || 0))
       .filter((n) => n > 0);
-    let lands = allLands.filter((l) => l.unlocked);
-    this.lastLandCount = lands.length;
+    let lands = allLands.filter((l) => l.unlocked && !l.isOccupiedSlave);
+    this.lastLandCount = allLands.filter((l) => l.unlocked).length;
     let opCount = 0;
     let mutated = false;
 
@@ -224,26 +229,27 @@ export class FarmScheduler {
 
     // 1. 批量收获成熟地块（对齐源站 farm/api.ts：优先数组批量发包，失败时退回逐块）
     const matureLands = CONFIG.farm.autoHarvest ? lands.filter((l) => l.isMature) : [];
-    let harvestedCount = 0;
+    const harvestedIds = [];
+    const harvestReplies = [];
     if (matureLands.length > 0) {
       await this.guard.waitAction();
       try {
-        await this.actions.harvest(matureLands.map((l) => l.id));
+        const rep = await this.actions.harvest(matureLands.map((l) => l.id));
+        if (rep) harvestReplies.push(rep);
         for (const l of matureLands) {
           l.isMature = false;
-          l.isWithered = true;
+          harvestedIds.push(l.id);
         }
-        harvestedCount += matureLands.length;
         opCount += matureLands.length;
         mutated = true;
       } catch {
         for (const l of matureLands) {
           await this.guard.waitAction();
           try {
-            await this.actions.harvest(l.id);
+            const rep = await this.actions.harvest(l.id);
+            if (rep) harvestReplies.push(rep);
             l.isMature = false;
-            l.isWithered = true;
-            harvestedCount++;
+            harvestedIds.push(l.id);
             opCount++;
             mutated = true;
           } catch (e) {
@@ -254,8 +260,17 @@ export class FarmScheduler {
     }
 
     // 收获后立即卖果，确保后续买种子时金币已入账（对齐源站 farmHarvested -> sellAllFruits）
-    if (harvestedCount > 0 && CONFIG.farm.autoSell) {
+    if (harvestedIds.length > 0 && CONFIG.farm.autoSell) {
       await this.daily.sellAllFruits().catch((e) => this.log(`收获后出售失败: ${e.message}`, 'WARN'));
+    }
+
+    // 对齐源站 resolveRemovableHarvestedLands：区分多季继续生长与真正枯萎，绝不误铲多季作物
+    const postHarvest = harvestedIds.length > 0
+      ? await this.actions.classifyHarvestedLands(harvestedIds, harvestReplies)
+      : { removable: [], growing: [] };
+    const removableSet = new Set(postHarvest.removable);
+    for (const l of lands) {
+      if (removableSet.has(l.id)) l.isWithered = true;
     }
 
     // 2. 批量铲除枯萎地块
@@ -286,7 +301,7 @@ export class FarmScheduler {
       }
     }
 
-    // 3. 连续种植空地 + 批量施肥
+    // 3. 连续种植空地 + 批量施肥（含多季进入下一季补肥 & 生长中仍可施普通肥地块）
     const emptyLands = CONFIG.farm.autoPlant ? lands.filter((l) => l.isEmpty) : [];
     let chosenSeedId = 0;
     const exhaustedSeedIds = new Set();
@@ -315,23 +330,35 @@ export class FarmScheduler {
       }
     }
 
-    if (CONFIG.farm.autoFertilize && plantedIds.length > 0) {
-      await this.guard.waitAction();
-      const fertTypes = await this.actions.fertilize(plantedIds).catch((e) => {
-        this.log(`[农田] 批量施肥跳过: ${e.message}`, 'WARN');
-        return 0;
-      });
-      if (fertTypes > 0) opCount += plantedIds.length * fertTypes;
+    if (CONFIG.farm.autoFertilize) {
+      const fertTargets = [...new Set([
+        ...plantedIds,
+        ...postHarvest.growing,
+        ...lands.filter((l) => l.canNormalFertilize).map((l) => l.id),
+      ])];
+      if (fertTargets.length > 0) {
+        await this.guard.waitAction();
+        const fertTypes = await this.actions.fertilize(fertTargets).catch((e) => {
+          this.log(`[农田] 批量施肥跳过: ${e.message}`, 'WARN');
+          return 0;
+        });
+        if (fertTypes > 0) {
+          opCount += fertTargets.length * fertTypes;
+          mutated = true;
+        }
+      }
     }
 
-    // 4. 批量浇水 / 除草 / 除虫 / 清理青蛙
+    // 4. 批量浇水 / 除草 / 除虫 / 清理青蛙等社交道具
     if (CONFIG.farm.autoCare) {
       const waterIds = lands.filter((l) => l.needsWater).map((l) => l.id);
       const weedIds = lands.filter((l) => l.needsWeed).map((l) => l.id);
       const insectIds = lands.filter((l) => l.needsInsect).map((l) => l.id);
-      if (waterIds.length > 0 || weedIds.length > 0 || insectIds.length > 0 || socialEventIds.length > 0) {
+      const fallbackLandId = lands.find((l) => !l.isEmpty)?.id || 0;
+      const hasSocialWork = socialEventIds.length > 0 && (weedIds.length > 0 || insectIds.length > 0 || fallbackLandId > 0);
+      if (waterIds.length > 0 || weedIds.length > 0 || insectIds.length > 0 || hasSocialWork) {
         await this.guard.waitAction();
-        await this.actions.careBatch(waterIds, weedIds, insectIds, socialEventIds).catch((e) => {
+        await this.actions.careBatch(waterIds, weedIds, insectIds, socialEventIds, fallbackLandId).catch((e) => {
           this.log(`[农田] 批量照料跳过: ${e.message}`, 'WARN');
         });
         opCount += Math.max(1, waterIds.length + weedIds.length + insectIds.length);

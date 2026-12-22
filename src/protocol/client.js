@@ -19,16 +19,39 @@ export class FarmClient {
     this.pending = new Map();
     this.hbTimer = null;
     this.heartbeatMisses = 0;
+    this.serverTimeOffsetMs = 0;
     this.onKickout = null;
     this.onDogSkillGiftPending = null;
     this.onLandsChanged = null;
     this.onFarmSocialEventsChanged = null;
     this.onRanchFacilitiesChanged = null;
+    this.onRanchMarketStockReady = null;
     this.aceTimers = [];
     this.aceAntiRunning = false;
     this.lastSpeedCheckAt = 0;
     this.tsdk = null;
     this.tokens = new GatewayTokenProvider();
+  }
+
+  syncServerTime(ts) {
+    const n = Number(ts || 0);
+    if (!Number.isFinite(n) || n <= 0) return;
+    const ms = n < 1e12 ? n * 1000 : n;
+    this.serverTimeOffsetMs = ms - Date.now();
+  }
+
+  getServerTimeMs() {
+    return Date.now() + this.serverTimeOffsetMs;
+  }
+
+  getServerTimeSec() {
+    return Math.floor(this.getServerTimeMs() / 1000);
+  }
+
+  serverTimeToLocalMs(serverMs) {
+    const n = Number(serverMs || 0);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return n - this.serverTimeOffsetMs;
   }
 
   setCode(newCode) {
@@ -152,7 +175,12 @@ export class FarmClient {
       level: Number(basic.level || 0),
       gold: Number(basic.gold || 0),
       exp: Number(basic.exp || 0),
+      coupon: 0,
+      goldBean: 0,
     };
+    if (reply?.time_now_millis) {
+      this.syncServerTime(reply.time_now_millis);
+    }
 
     console.log(
       `[WS] PlayerLogin 成功: ${this.userInfo.name || '未知'} (GID=${this.gid}, Lv.${this.userInfo.level}, 金币=${this.userInfo.gold})`
@@ -171,9 +199,13 @@ export class FarmClient {
   }
 
   async switchScene(globalSceneId = 1) {
-    return this.call('gamepb.globalscenepb.GlobalSceneService', 'PlayerSceneLogin', {
+    const reply = await this.call('gamepb.globalscenepb.GlobalSceneService', 'PlayerSceneLogin', {
       global_scene_id: Number(globalSceneId) || 1,
     });
+    if (reply?.server_time) {
+      this.syncServerTime(reply.server_time);
+    }
+    return reply;
   }
 
   tryLookup(typeName) {
@@ -213,8 +245,11 @@ export class FarmClient {
         client_version: CONFIG.clientVersion,
         field_3: 0,
       })
-        .then(() => {
+        .then((hbReply) => {
           this.heartbeatMisses = 0;
+          if (hbReply?.server_time) {
+            this.syncServerTime(hbReply.server_time);
+          }
         })
         .catch((e) => {
           this.heartbeatMisses += 1;
@@ -427,6 +462,36 @@ export class FarmClient {
         console.warn(`[WS] 收到踢下线通知: ${reason}`);
         if (typeof this.onKickout === 'function') {
           this.onKickout(reason);
+        }
+      } else if (type.includes('ItemNotify')) {
+        const ItemNotify = this.tryLookup('gamepb.itempb.ItemNotify');
+        if (ItemNotify) {
+          const n = ItemNotify.decode(ev.body);
+          for (const itemChg of n.items || []) {
+            const item = itemChg?.item;
+            if (!item) continue;
+            const id = Number(item.id || 0);
+            const count = Number(item.count || 0);
+            const delta = Number(itemChg.delta || 0);
+            if (this.userInfo) {
+              if (id === 1101) {
+                if (count > 0) this.userInfo.exp = count;
+                else if (delta !== 0) this.userInfo.exp = Math.max(0, Number(this.userInfo.exp || 0) + delta);
+              } else if (id === 1 || id === 1001) {
+                if (count > 0) this.userInfo.gold = count;
+                else if (delta !== 0) this.userInfo.gold = Math.max(0, Number(this.userInfo.gold || 0) + delta);
+              } else if (id === 1002) {
+                if (count > 0) this.userInfo.coupon = count;
+                else if (delta !== 0) this.userInfo.coupon = Math.max(0, Number(this.userInfo.coupon || 0) + delta);
+              } else if (id === 1005) {
+                if (count > 0) this.userInfo.goldBean = count;
+                else if (delta !== 0) this.userInfo.goldBean = Math.max(0, Number(this.userInfo.goldBean || 0) + delta);
+              }
+            }
+            if ((id === 7002 || id === 1008) && delta > 0 && typeof this.onRanchMarketStockReady === 'function') {
+              this.onRanchMarketStockReady({ id, count, delta });
+            }
+          }
         }
       } else if (type.includes('BasicNotify')) {
         const BasicNotify = this.tryLookup('gamepb.userpb.BasicNotify');

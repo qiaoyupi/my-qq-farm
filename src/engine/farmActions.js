@@ -1,11 +1,18 @@
 import { CONFIG } from '../../config.js';
-import { getPlantBySeedId, getSeedName } from './plantData.js';
+import {
+  getPlantById,
+  getPlantBySeedId,
+  getPlantExpPerHour,
+  getSeedName,
+  isInvalidSeedId,
+} from './plantData.js';
 
 const PLANT_SVC = 'gamepb.plantpb.PlantService';
 const SHOP_SVC = 'gamepb.shoppb.ShopService';
 const ITEM_SVC = 'gamepb.itempb.ItemService';
 const PHASE_MATURE = 6;
 const PHASE_DEAD = 7;
+const HEIBULIN_SEED_ID = 20017; // 黑布林种子（琼酿换万金核心原料）
 
 function toMs(ts) {
   const n = Number(ts || 0);
@@ -18,10 +25,49 @@ export function getBagItems(bagReply) {
   return bagReply?.items || [];
 }
 
+function getCurrentPhaseVal(plant, nowMs) {
+  const phases = Array.isArray(plant?.phases) ? plant.phases : [];
+  if (phases.length === 0) return 0;
+  let currentPhase = 0;
+  for (const p of phases) {
+    const beginMs = toMs(p?.begin_time);
+    if (beginMs > 0 && beginMs <= nowMs) {
+      currentPhase = Number(p.phase || 0);
+    }
+  }
+  if (currentPhase === 0) {
+    currentPhase = Number(phases[0]?.phase || 0);
+  }
+  return currentPhase;
+}
+
+function hasRemainingSeasons(plant) {
+  if (!plant) return false;
+  const plantId = Number(plant.id || 0);
+  const cfg = plantId > 0 ? getPlantById(plantId) : null;
+  const totalSeason = Math.max(1, Number(cfg?.seasons || 1));
+  const rawSeason = Number(plant.season || 0);
+  const currentSeason = rawSeason > 0 ? rawSeason : 1;
+  return currentSeason > 1 || currentSeason < totalSeason;
+}
+
 export class FarmActions {
   constructor(client) {
     this.client = client;
     this.fertilizerEmptyUntil = new Map();
+  }
+
+  getServerNowMs() {
+    return this.client.getServerTimeMs ? this.client.getServerTimeMs() : Date.now();
+  }
+
+  getServerNowSec() {
+    return this.client.getServerTimeSec ? this.client.getServerTimeSec() : Math.floor(Date.now() / 1000);
+  }
+
+  toLocalMs(serverMs) {
+    if (!serverMs || serverMs <= 0) return 0;
+    return this.client.serverTimeToLocalMs ? this.client.serverTimeToLocalMs(serverMs) : serverMs;
   }
 
   isFertilizerEmpty(fertilizerId) {
@@ -44,15 +90,41 @@ export class FarmActions {
     const resp = await this.fetchLandsRaw();
     const rawLands = resp.lands || [];
     const socialEvents = resp.social_events || [];
-    const nowMs = Date.now();
+    const nowMs = this.getServerNowMs();
+
+    // 识别 2x2 等多格作物的从属地块（master_land_id / slave_land_ids），避免重复操作从属格
+    const landsById = new Map();
+    const slaveIds = new Set();
+    for (const l of rawLands) {
+      const id = Number(l?.id || 0);
+      if (id > 0) landsById.set(id, l);
+    }
+    for (const l of rawLands) {
+      const id = Number(l?.id || 0);
+      const masterId = Number(l?.master_land_id || 0);
+      if (masterId > 0 && masterId !== id) {
+        const masterLand = landsById.get(masterId);
+        if (masterLand?.plant && (masterLand.plant.phases?.length || 0) > 0) {
+          slaveIds.add(id);
+        }
+      }
+      for (const sid of l?.slave_land_ids || []) {
+        const s = Number(sid || 0);
+        if (s > 0 && s !== id && l?.plant && (l.plant.phases?.length || 0) > 0) {
+          slaveIds.add(s);
+        }
+      }
+    }
 
     const parsed = rawLands.map((l) => {
+      const id = Number(l.id);
+      const isOccupiedSlave = slaveIds.has(id);
       const plant = l.plant || null;
-      const hasPlant = Boolean(plant && Number(plant.id || 0) !== 0);
+      const hasPlant = Boolean(!isOccupiedSlave && plant && Number(plant.id || 0) !== 0);
       const phases = hasPlant ? plant.phases || [] : [];
 
       let currentPhase = 0;
-      let matureAtMs = 0;
+      let matureAtServerMs = 0;
       let hasDryTime = false;
       let hasWeedTime = false;
       let hasInsectTime = false;
@@ -60,7 +132,7 @@ export class FarmActions {
       for (const p of phases) {
         const beginMs = toMs(p.begin_time);
         if (p.phase === PHASE_MATURE && beginMs > 0) {
-          matureAtMs = beginMs;
+          matureAtServerMs = beginMs;
         }
         if (beginMs > 0 && beginMs <= nowMs) {
           currentPhase = p.phase;
@@ -70,24 +142,31 @@ export class FarmActions {
         }
       }
 
-      const needsWater = Boolean(Number(plant?.dry_num || 0) > 0 || hasDryTime);
-      const needsWeed = Boolean((plant?.weed_owners?.length || 0) > 0 || hasWeedTime);
-      const needsInsect = Boolean((plant?.insect_owners?.length || 0) > 0 || hasInsectTime);
+      const needsWater = hasPlant && Boolean(Number(plant?.dry_num || 0) > 0 || hasDryTime);
+      const needsWeed = hasPlant && Boolean((plant?.weed_owners?.length || 0) > 0 || hasWeedTime);
+      const needsInsect = hasPlant && Boolean((plant?.insect_owners?.length || 0) > 0 || hasInsectTime);
+      const leftInorcFertTimes = hasPlant ? Number(plant?.left_inorc_fert_times || 0) : 0;
+      const isMature = Boolean(l.unlocked) && hasPlant && currentPhase === PHASE_MATURE;
+      const isWithered = Boolean(l.unlocked) && hasPlant && currentPhase === PHASE_DEAD;
+      const canNormalFertilize =
+        Boolean(l.unlocked) && hasPlant && !isMature && !isWithered && leftInorcFertTimes > 0;
 
       return {
-        id: Number(l.id),
+        id,
         unlocked: Boolean(l.unlocked),
+        isOccupiedSlave,
         level: Number(l.level || 0),
         couldUnlock: Boolean(l.could_unlock),
         couldUpgrade: Boolean(l.could_upgrade),
-        isEmpty: Boolean(l.unlocked) && !hasPlant,
-        isMature: Boolean(l.unlocked) && hasPlant && currentPhase === PHASE_MATURE,
-        isWithered: Boolean(l.unlocked) && hasPlant && currentPhase === PHASE_DEAD,
+        isEmpty: Boolean(l.unlocked) && !isOccupiedSlave && !hasPlant,
+        isMature,
+        isWithered,
+        canNormalFertilize,
         needsCare: Boolean(l.unlocked) && hasPlant && (needsWater || needsWeed || needsInsect),
         needsWater,
         needsWeed,
         needsInsect,
-        matureAtMs,
+        matureAtMs: matureAtServerMs > 0 ? this.toLocalMs(matureAtServerMs) : 0,
         plantName: plant?.name || '',
         raw: l,
       };
@@ -95,6 +174,78 @@ export class FarmActions {
 
     parsed.socialEvents = socialEvents;
     return parsed;
+  }
+
+  /**
+   * 对齐源站 resolveRemovableHarvestedLands：
+   * 根据收获回包（缺省时补拉一次 AllLands）区分“真正枯萎可铲除”和“多季作物进入下一季仍在生长”。
+   * 状态仍未知的地块宁可跳过也不强行铲除，防止误铲多季/合种作物。
+   */
+  async classifyHarvestedLands(harvestedLandIds, harvestReplies = []) {
+    const ids = [...new Set((harvestedLandIds || []).map(Number).filter((n) => n > 0))];
+    if (ids.length === 0) return { removable: [], growing: [] };
+
+    const nowMs = this.getServerNowMs();
+    const classifyFromMap = (targetIds, map) => {
+      const removable = [];
+      const growing = [];
+      const unknown = [];
+      for (const id of targetIds) {
+        const land = map.get(id);
+        if (!land) {
+          unknown.push(id);
+          continue;
+        }
+        const plant = land.plant;
+        if (!plant || Number(plant.id || 0) === 0 || !Array.isArray(plant.phases) || plant.phases.length === 0) {
+          removable.push(id);
+          continue;
+        }
+        const phaseVal = getCurrentPhaseVal(plant, nowMs);
+        if (phaseVal === PHASE_DEAD || phaseVal === 0) {
+          removable.push(id);
+        } else if ((phaseVal >= 1 && phaseVal <= PHASE_MATURE) || hasRemainingSeasons(plant)) {
+          growing.push(id);
+        } else {
+          unknown.push(id);
+        }
+      }
+      return { removable, growing, unknown };
+    };
+
+    const replyMap = new Map();
+    const list = Array.isArray(harvestReplies) ? harvestReplies : [harvestReplies];
+    for (const rep of list) {
+      for (const land of rep?.land || []) {
+        const id = Number(land?.id || 0);
+        if (id > 0) replyMap.set(id, land);
+      }
+    }
+
+    const first = classifyFromMap(ids, replyMap);
+    const removable = [...first.removable];
+    const growing = [...first.growing];
+
+    if (first.unknown.length > 0) {
+      try {
+        const latest = await this.fetchLandsRaw();
+        const latestMap = new Map();
+        for (const land of latest?.lands || []) {
+          const id = Number(land?.id || 0);
+          if (id > 0) latestMap.set(id, land);
+        }
+        const second = classifyFromMap(first.unknown, latestMap);
+        removable.push(...second.removable);
+        growing.push(...second.growing);
+      } catch {
+        // 补拉失败时跳过未知地块，不盲目铲除
+      }
+    }
+
+    return {
+      removable: [...new Set(removable)],
+      growing: [...new Set(growing)],
+    };
   }
 
   async harvest(landIds) {
@@ -120,25 +271,39 @@ export class FarmActions {
   async resolveSeedToPlant(needCount = 1, excludeSeedIds = new Set()) {
     const preferredSeedId = Number(CONFIG.farm.defaultSeedId || 0);
 
-    // 1. 先查背包里有没有可用种子（自动跳过已种光的种子）
+    // 1. 先查背包里有没有可用种子（过滤无效作物；启用琼酿换万金时优先黑布林，其余按每小时经验效率优先）
     try {
       const bag = await this.client.call(ITEM_SVC, 'Bag', {});
       const items = getBagItems(bag);
-      if (preferredSeedId > 0 && !excludeSeedIds.has(preferredSeedId)) {
+      if (preferredSeedId > 0 && !excludeSeedIds.has(preferredSeedId) && !isInvalidSeedId(preferredSeedId)) {
         const hit = items.find(
           (it) => Number(it.id) === preferredSeedId && Number(it.count || 0) > 0 && !it.locked
         );
         if (hit) return preferredSeedId;
       }
       const bagSeeds = items
-        .filter(
-          (it) =>
+        .filter((it) => {
+          const sid = Number(it.id || 0);
+          return (
             Number(it.count || 0) > 0 &&
             !it.locked &&
-            !excludeSeedIds.has(Number(it.id)) &&
-            getPlantBySeedId(it.id)
-        )
-        .sort((a, b) => Number(b.id) - Number(a.id));
+            !excludeSeedIds.has(sid) &&
+            !isInvalidSeedId(sid) &&
+            getPlantBySeedId(sid)
+          );
+        })
+        .sort((a, b) => {
+          const aid = Number(a.id);
+          const bid = Number(b.id);
+          if (CONFIG.farm.autoQingMei) {
+            if (aid === HEIBULIN_SEED_ID && bid !== HEIBULIN_SEED_ID) return -1;
+            if (bid === HEIBULIN_SEED_ID && aid !== HEIBULIN_SEED_ID) return 1;
+          }
+          const aExpH = getPlantExpPerHour(aid);
+          const bExpH = getPlantExpPerHour(bid);
+          if (bExpH !== aExpH) return bExpH - aExpH;
+          return bid - aid;
+        });
       if (bagSeeds.length > 0 && (preferredSeedId <= 0 || excludeSeedIds.has(preferredSeedId))) {
         return Number(bagSeeds[0].id);
       }
@@ -150,18 +315,21 @@ export class FarmActions {
     if (CONFIG.farm.autoBuySeed) {
       try {
         const shop = await this.client.call(SHOP_SVC, 'ShopInfo', { shop_id: 2 });
-        const nowSec = Math.floor(Date.now() / 1000);
+        const nowSec = this.getServerNowSec();
         const goodsList = (shop.goods_list || [])
-          .filter(
-            (g) =>
+          .filter((g) => {
+            const sid = Number(g.item_id || 0);
+            if (sid <= 0 || excludeSeedIds.has(sid) || isInvalidSeedId(sid)) return false;
+            return (
               g.unlocked &&
               !g.owned &&
-              Number(g.item_id || 0) > 0 &&
               Number(g.price || 0) > 0 &&
-              !excludeSeedIds.has(Number(g.item_id)) &&
               (Number(g.limit_count || 0) === 0 || Number(g.bought_num || 0) < Number(g.limit_count))
-          )
+            );
+          })
           .map((g) => {
+            const seedId = Number(g.item_id);
+            const plantCfg = getPlantBySeedId(seedId);
             const inDiscount =
               Number(g.discount_start_time || 0) > 0 &&
               Number(g.discount_start_time) <= nowSec &&
@@ -169,7 +337,15 @@ export class FarmActions {
             const unitPrice = Number(inDiscount ? g.discount_price : g.price) || Number(g.price) || 0;
             const limit = Number(g.limit_count || 0);
             const limitLeft = limit > 0 ? Math.max(0, limit - Number(g.bought_num || 0)) : Infinity;
-            return { raw: g, id: Number(g.id), seedId: Number(g.item_id), unitPrice, limitLeft };
+            return {
+              raw: g,
+              id: Number(g.id),
+              seedId,
+              size: Math.max(1, Number(plantCfg?.size || 1)),
+              expPerHour: getPlantExpPerHour(seedId),
+              unitPrice,
+              limitLeft,
+            };
           })
           .filter((g) => g.unitPrice > 0 && g.limitLeft > 0);
 
@@ -178,9 +354,13 @@ export class FarmActions {
           target = goodsList.find((g) => g.seedId === preferredSeedId) || null;
         }
         if (!target && goodsList.length > 0) {
-          // 按单价/等级从高到低挑选买得起的种子
+          // 优先买单格作物中买得起且每小时经验效率最高的种子，无配置时按单价降序兜底
+          const singleGrid = goodsList.filter((g) => g.size === 1);
+          const pool = singleGrid.length > 0 ? singleGrid : goodsList;
           const gold = Number(this.client.userInfo?.gold || 0);
-          const sorted = [...goodsList].sort((a, b) => b.unitPrice - a.unitPrice);
+          const sorted = [...pool].sort(
+            (a, b) => b.expPerHour - a.expPerHour || b.unitPrice - a.unitPrice
+          );
           target =
             sorted.find((g) => gold <= 0 || g.unitPrice <= gold) ||
             sorted[sorted.length - 1];
@@ -212,6 +392,8 @@ export class FarmActions {
   async plantBestSeed(landId, preselectedSeedId = 0, remainingEmpty = 1, exhaustedSeedIds = new Set()) {
     let seedId = preselectedSeedId || (await this.resolveSeedToPlant(remainingEmpty, exhaustedSeedIds));
     for (let attempt = 0; attempt < 3; attempt++) {
+      const plantCfg = getPlantBySeedId(seedId);
+      const autoSlave = Boolean(plantCfg && Number(plantCfg.size || 1) > 1);
       console.log(`[Action] 种植地块 #${landId} (${getSeedName(seedId)} / ID=${seedId})`);
       try {
         await this.client.call(PLANT_SVC, 'Plant', {
@@ -219,7 +401,7 @@ export class FarmActions {
             {
               seed_id: seedId,
               land_ids: [landId],
-              auto_slave: false,
+              auto_slave: autoSlave,
             },
           ],
         });
@@ -278,15 +460,20 @@ export class FarmActions {
     return appliedTypes;
   }
 
-  async careBatch(waterIds = [], weedIds = [], insectIds = [], socialEventItemIds = []) {
+  async careBatch(waterIds = [], weedIds = [], insectIds = [], socialEventItemIds = [], fallbackLandId = 0) {
     const hostGid = this.client.gid || 0;
     if (waterIds.length > 0) {
       console.log(`[Action] 批量浇水 (${waterIds.length} 块)`);
       await this.client.call(PLANT_SVC, 'WaterLand', { land_ids: waterIds, host_gid: hostGid });
     }
-    const farmIds = Array.from(new Set([...weedIds, ...insectIds]));
-    if (farmIds.length > 0 || socialEventItemIds.length > 0) {
-      console.log(`[Action] 批量务农(除草/除虫) (${farmIds.length} 块)`);
+    let farmIds = Array.from(new Set([...weedIds, ...insectIds]));
+    // 对齐源站 farm/scheduler.ts：仅有农场级社交道具（青蛙/烟花/小兔子等）无草虫时，
+    // Farming 仍需携带一块有效作物地块，否则服务端会拒绝空的 land_ids
+    if (farmIds.length === 0 && socialEventItemIds.length > 0 && Number(fallbackLandId) > 0) {
+      farmIds = [Number(fallbackLandId)];
+    }
+    if (farmIds.length > 0) {
+      console.log(`[Action] 批量务农(除草/除虫/社交道具) (${farmIds.length} 块)`);
       try {
         await this.client.call(PLANT_SVC, 'Farming', {
           land_ids: farmIds,
@@ -311,7 +498,8 @@ export class FarmActions {
       land.needsWater ? [land.id] : [],
       land.needsWeed ? [land.id] : [],
       land.needsInsect ? [land.id] : [],
-      socialEventItemIds
+      socialEventItemIds,
+      land.id
     );
   }
 

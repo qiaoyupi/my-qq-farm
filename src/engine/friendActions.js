@@ -172,7 +172,7 @@ export class FriendActions {
   }
 
   async visitOneFriend(gid) {
-    const nowMs = Date.now();
+    const nowMs = this.client.getServerTimeMs ? this.client.getServerTimeMs() : Date.now();
     let helpCount = 0;
     let stealCount = 0;
 
@@ -180,6 +180,16 @@ export class FriendActions {
     try {
       const enter = await this.client.call(VISIT_SVC, 'Enter', { host_gid: gid, reason: 2 });
       const lands = enter?.lands || [];
+      const slaveIds = new Set();
+      for (const l of lands) {
+        const lid = Number(l?.id || 0);
+        const masterId = Number(l?.master_land_id || 0);
+        if (masterId > 0 && masterId !== lid) slaveIds.add(lid);
+        for (const sid of l?.slave_land_ids || []) {
+          const s = Number(sid || 0);
+          if (s > 0 && s !== lid) slaveIds.add(s);
+        }
+      }
       const waterIds = [];
       const farmIds = [];
       const stealIds = [];
@@ -187,8 +197,9 @@ export class FriendActions {
 
       for (const l of lands) {
         if (!l?.unlocked || !l?.plant || Number(l.plant.id || 0) === 0) continue;
-        const plant = l.plant;
         const id = Number(l.id);
+        if (slaveIds.has(id)) continue;
+        const plant = l.plant;
         const phases = plant.phases || [];
         let currentPhase = 0;
         let hasDry = false;

@@ -170,7 +170,7 @@ export class RanchActions {
   }
 
   updateNextActionAt(facilities) {
-    const nowMs = Date.now();
+    const nowMs = this.client.getServerTimeMs ? this.client.getServerTimeMs() : Date.now();
     let earliest = Infinity;
     for (const f of facilities || []) {
       if (Number(f?.state) !== 1) continue;
@@ -185,7 +185,10 @@ export class RanchActions {
         if (deliverAt > nowMs && deliverAt < earliest) earliest = deliverAt;
       }
     }
-    this.nextActionAtMs = earliest;
+    this.nextActionAtMs =
+      Number.isFinite(earliest) && this.client.serverTimeToLocalMs
+        ? this.client.serverTimeToLocalMs(earliest)
+        : earliest;
   }
 
   async runRoutine(force = false) {
@@ -423,7 +426,7 @@ export class RanchActions {
           const coinItem = allBagItems.find((it) => Number(it.id) === 1007);
           const ranchCoins = coinItem ? Number(coinItem.count || 0) : Infinity;
           const propShop = await this.client.call(SHOP_SVC, 'ShopInfo', { shop_id: 6 });
-          const nowSec = Math.floor(Date.now() / 1000);
+          const nowSec = this.client.getServerTimeSec ? this.client.getServerTimeSec() : Math.floor(Date.now() / 1000);
           const grassGood = (propShop?.goods_list || []).find(
             (g) =>
               g.unlocked &&
@@ -519,7 +522,7 @@ export class RanchActions {
 
   async activateShedsAndCompleteUpgrades(facilities) {
     let ops = 0;
-    const nowMs = Date.now();
+    const nowMs = this.client.getServerTimeMs ? this.client.getServerTimeMs() : Date.now();
 
     for (const f of facilities) {
       const instId = Number(f.instance_id || 0);
@@ -657,11 +660,12 @@ export class RanchActions {
         const itemType = ranchItemTypeMap.get(id);
         return itemType === 106 || itemType === 107 || Boolean(it.item_detail?.ranch_product);
       })
-      .map((it) => ({
-        id: Number(it.id),
-        uid: Number(it.uid || 0),
-        count: Number(it.count),
-      }));
+      .map((it) => {
+        const payload = { id: Number(it.id), count: Number(it.count) };
+        const uidStr = it.uid != null ? String(it.uid).trim() : '';
+        if (uidStr && uidStr !== '0') payload.uid = uidStr;
+        return payload;
+      });
     if (toSell.length === 0) return 0;
 
     await this.guard.waitAction();
@@ -694,11 +698,11 @@ export class RanchActions {
       const entries = Array.isArray(panel.entries) ? panel.entries : [];
       const placed = entries.filter((e) => Number(e?.slot_index || 0) > 0);
       const available = entries
-        .filter((e) => Number(e?.slot_index || 0) <= 0 && Number(e?.item_uid || 0) > 0)
+        .filter((e) => Number(e?.slot_index || 0) <= 0 && e?.item_uid != null && String(e.item_uid).trim() !== '' && String(e.item_uid).trim() !== '0')
         .map((e) => {
           const color = e?.data?.items?.[0]?.detail?.animals?.[0]?.shine?.color || {};
           return {
-            uid: Number(e.item_uid),
+            uid: String(e.item_uid).trim(),
             itemId: Number(e.item_id || 0),
             tier: Number(color.tier || 0),
             score: Number(color.score || 0),
@@ -753,15 +757,14 @@ export class RanchActions {
       const count = Number(it.count || 0);
       await this.guard.waitAction();
       try {
+        const itemPayload = { id: SHINE_GIFT_ITEM_ID, count };
+        const uidStr = it.uid != null ? String(it.uid).trim() : '';
+        if (uidStr && uidStr !== '0') itemPayload.uid = uidStr;
         await this.client.call(
           ITEM_SVC,
           'Use',
           {
-            item: {
-              id: SHINE_GIFT_ITEM_ID,
-              uid: Number(it.uid || 0),
-              count,
-            },
+            item: itemPayload,
           },
           10000,
           {
@@ -787,8 +790,8 @@ export class RanchActions {
     for (const it of bag.physical_items || []) {
       const id = Number(it?.id || 0);
       const count = Number(it?.count || 0);
-      const uid = Number(it?.uid || 0);
-      if (id <= 0 || count <= 0 || uid <= 0 || it.is_locked) continue;
+      const uid = it?.uid != null ? String(it.uid).trim() : '';
+      if (id <= 0 || count <= 0 || !uid || uid === '0' || it.is_locked) continue;
       const isNormal = NORMAL_CAN_SECS.has(id);
       const isOrganic = ORGANIC_CAN_SECS.has(id);
       if (!isNormal && !isOrganic) continue;
@@ -947,7 +950,7 @@ export class RanchActions {
       );
       if (!market?.opened || !market?.present) return 0;
 
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = this.client.getServerTimeSec ? this.client.getServerTimeSec() : Math.floor(Date.now() / 1000);
       const ranchLevel = getRanchLevel(bag);
       const periodDay = Number(market.period_day || 0);
       const roundIndex = Number(market.round_index || 0);
@@ -1196,7 +1199,7 @@ export class RanchActions {
     const goodsList = shopReply?.goods_list || [];
     if (goodsList.length === 0) return ops;
 
-    const nowSec = Math.floor(Date.now() / 1000);
+    const nowSec = this.client.getServerTimeSec ? this.client.getServerTimeSec() : Math.floor(Date.now() / 1000);
     const shopCubs = goodsList
       .map((g) => {
         const itemId = Number(g.item_id || 0);

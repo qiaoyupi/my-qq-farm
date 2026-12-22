@@ -243,13 +243,10 @@ export class DailyActions {
       const count = Math.max(1, Number(it.count || 0));
       await this.guard.waitAction();
       try {
-        await this.client.call(ITEM_SVC, 'Use', {
-          item: {
-            id: CHARITY_SETTLEMENT_GIFT_ID,
-            count,
-            uid: Number(it.uid || 0),
-          },
-        });
+        const itemPayload = { id: CHARITY_SETTLEMENT_GIFT_ID, count };
+        const uidStr = it.uid != null ? String(it.uid).trim() : '';
+        if (uidStr && uidStr !== '0') itemPayload.uid = uidStr;
+        await this.client.call(ITEM_SVC, 'Use', { item: itemPayload });
         opened += count;
       } catch {
         // 背包变化或暂不可用时下次再试
@@ -431,7 +428,7 @@ export class DailyActions {
     const remaining = Math.max(0, limitMax - boughtCount);
     if (remaining <= 0) return 0;
 
-    const nowSec = Math.floor(now / 1000);
+    const nowSec = this.client.getServerTimeSec ? this.client.getServerTimeSec() : Math.floor(now / 1000);
     const promoActive =
       Number(target.discount_price || 0) > 0 &&
       Number(target.promotion_start_time || 0) <= nowSec &&
@@ -481,13 +478,10 @@ export class DailyActions {
       const count = Math.max(1, Number(it.count || 0));
       await this.guard.waitAction();
       try {
-        await this.client.call(ITEM_SVC, 'Use', {
-          item: {
-            id: GOLD_BEAN_COLLECTION_GIFT_ITEM_ID,
-            count,
-            uid: Number(it.uid || 0),
-          },
-        });
+        const itemPayload = { id: GOLD_BEAN_COLLECTION_GIFT_ITEM_ID, count };
+        const uidStr = it.uid != null ? String(it.uid).trim() : '';
+        if (uidStr && uidStr !== '0') itemPayload.uid = uidStr;
+        await this.client.call(ITEM_SVC, 'Use', { item: itemPayload });
         opened += count;
       } catch {
         // 背包变化或暂不可用时下次再试
