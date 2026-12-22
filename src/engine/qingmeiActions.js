@@ -210,8 +210,8 @@ export class QingMeiActions {
       activity_id: QINGMEI_BREW_ACTIVITY_ID,
       operate_type: 7,
     });
-    const brew = queryRep?.data?.qingmei_brew;
-    if (!brew) return;
+    // proto3 中未开酿或已结算时服务端会省略空对象 qingmei_brew，与源站一致回退为空对象继续检查背包黑布林
+    const brew = queryRep?.data?.qingmei_brew || {};
 
     let baseGold = num(brew.base_gold);
     let currentRound = num(brew.current_round);

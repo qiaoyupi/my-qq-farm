@@ -38,6 +38,8 @@ export const CONFIG = {
     autoTask: true,               // 自动领每日任务、成长任务、活跃度、图鉴奖励
     autoEmail: true,              // 每日自动一键领取邮箱奖励
     autoFreeGifts: true,          // 自动领商城免费礼包、QQ会员、月卡、每日分享
+    autoBuyGoldBeanCollectionGift: true,  // 每周自动用金豆豆购买商城「金豆豆藏品礼包」(限购50，绝不花钻石/点券)
+    autoOpenGoldBeanCollectionGift: true, // 自动开启背包中的「金豆豆藏品礼包」(101619)
     autoQingMei: true,            // 琼酿换万金：每日领黑布林种子 + 酿造 3 轮 + 1.5 倍结算金豆豆
 
     // 牧场 & 宠物

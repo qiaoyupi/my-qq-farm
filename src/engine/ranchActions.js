@@ -96,16 +96,26 @@ function loadAnimalTables() {
   }
   let labAnimals = [];
   let ranchLevels = [];
+  const ranchItemTypeMap = new Map();
   try {
     const labPath = path.resolve(process.cwd(), 'data', 'MCLabConfig.json');
     const levelPath = path.resolve(process.cwd(), 'data', 'BigFarmLevel.json');
+    const itemPath = path.resolve(process.cwd(), 'data', 'MCItemInfo.json');
     if (fs.existsSync(labPath)) labAnimals = JSON.parse(fs.readFileSync(labPath, 'utf-8'));
     if (fs.existsSync(levelPath)) ranchLevels = JSON.parse(fs.readFileSync(levelPath, 'utf-8'));
+    if (fs.existsSync(itemPath)) {
+      const items = JSON.parse(fs.readFileSync(itemPath, 'utf-8'));
+      for (const row of items) {
+        const id = Number(row?.id || 0);
+        const type = Number(row?.type || 0);
+        if (id > 0 && type > 0) ranchItemTypeMap.set(id, type);
+      }
+    }
   } catch {}
-  return { animalMap, cubMap, labAnimals, ranchLevels };
+  return { animalMap, cubMap, labAnimals, ranchLevels, ranchItemTypeMap };
 }
 
-const { animalMap, cubMap, labAnimals, ranchLevels } = loadAnimalTables();
+const { animalMap, cubMap, labAnimals, ranchLevels, ranchItemTypeMap } = loadAnimalTables();
 
 function getBagItemCount(bag, itemId) {
   const all = [...(bag?.physical_items || []), ...(bag?.virtual_items || [])];
@@ -632,15 +642,21 @@ export class RanchActions {
 
   async sellRanchProducts(bag) {
     const toSell = (bag?.physical_items || [])
-      .filter(
-        (it) =>
-          !it.is_locked &&
-          Number(it.id) !== PINE_CONE_ITEM_ID &&
-          Number(it.id) !== POOP_ITEM_ID &&
-          Number(it.count || 0) > 0 &&
-          it.item_detail?.ranch_product &&
-          (it.show?.sells?.length || 0) > 0
-      )
+      .filter((it) => {
+        const id = Number(it?.id || 0);
+        const count = Number(it?.count || 0);
+        if (id <= 0 || count <= 0 || it.is_locked) return false;
+        if (id === PINE_CONE_ITEM_ID || id === POOP_ITEM_ID) return false;
+        if ((it.show?.sell_cond?.length || 0) > 0) return false;
+        const sells = it.show?.sells || [];
+        if (sells.length === 0 || !sells.every((s) => Number(s?.id || 0) > 0 && Number(s?.count || 0) > 0)) {
+          return false;
+        }
+        // 与源站一致：普通牧场产物 (type=106) 和普通成年动物 (type=107) 不带 item_detail.ranch_product，
+        // 仅巨大/变异产物才带该字段，因此按 MCItemInfo 配置表类型 + ranch_product 兜底识别
+        const itemType = ranchItemTypeMap.get(id);
+        return itemType === 106 || itemType === 107 || Boolean(it.item_detail?.ranch_product);
+      })
       .map((it) => ({
         id: Number(it.id),
         uid: Number(it.uid || 0),

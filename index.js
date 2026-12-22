@@ -1,4 +1,4 @@
-import { installLogger } from './src/logger.js';
+import { installLogger, printBanner } from './src/logger.js';
 installLogger();
 
 import fs from 'node:fs';
@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { CONFIG } from './config.js';
 import { FarmClient } from './src/protocol/client.js';
 import { FarmActions } from './src/engine/farmActions.js';
 import { RiskGuard } from './src/risk/guard.js';
@@ -55,6 +56,15 @@ const scheduler = new FarmScheduler({
   actions,
   guard,
   notify: sendAlert,
+});
+
+const sleepRange = `${String(CONFIG.risk.sleepStartHour).padStart(2, '0')}:00~${String(CONFIG.risk.sleepEndHour).padStart(2, '0')}:00`;
+printBanner({
+  title: 'QQ 经典农场 · 自动挂机服务',
+  details: [
+    `版本: ${CONFIG.clientVersion} (${CONFIG.platform.toUpperCase()})   夜间低频: ${sleepRange}`,
+    `施肥: ${CONFIG.farm.fertilizerMode || 'normal'}   好友牧场每轮: ${CONFIG.farm.friendRanchMaxPerRound || 3} 家   热更新端口: ${CONFIG.hotReloadPort}`,
+  ],
 });
 
 checkRefRepoUpdate();

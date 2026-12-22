@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG } from '../../config.js';
 import { getBagItems } from './farmActions.js';
-import { getFruitName, isFruitItemId, getSeedName } from './plantData.js';
+import { getFruitName, isFruitItemId, getSeedName, getItemInfo } from './plantData.js';
 
 const ITEM_SVC = 'gamepb.itempb.ItemService';
 const TASK_SVC = 'gamepb.taskpb.TaskService';
@@ -15,6 +15,10 @@ const SOLAR_SVC = 'gamepb.solartermspb.SolarTermsV2Service';
 const MYSTERY_SVC = 'gamepb.mysteryshoppb.MysteryShopService';
 const SHOP_SVC = 'gamepb.shoppb.ShopService';
 const GOLD_ITEM_ID = 1001;
+const GOLD_BEAN_ITEM_ID = 1005;
+const LIMITED_MALL_SLOT_TYPE = 5;
+const GOLD_BEAN_COLLECTION_GOODS_ID = 1047;
+const GOLD_BEAN_COLLECTION_GIFT_ITEM_ID = 101619;
 const RARE_SHOP_ID = 8;
 const PERIODIC_CHECK_MS = 30 * 60 * 1000;
 
@@ -58,6 +62,8 @@ export class DailyActions {
     this.doneDates = new Map();
     this.lastEmailCheckAt = 0;
     this.lastCharityGiftCheckAt = 0;
+    this.lastCollectionGiftBuyAt = 0;
+    this.lastCollectionGiftOpenAt = 0;
     this.lastIllustratedCheckAt = 0;
     this.lastSolarCheckAt = 0;
     this.lastMysteryCheckAt = 0;
@@ -102,6 +108,18 @@ export class DailyActions {
       }
       await this.runSolarCalendar().catch((e) => this.log(`节气日历检查失败: ${e.message}`, 'WARN'));
     }
+    let boughtCollectionGifts = 0;
+    if (CONFIG.farm.autoBuyGoldBeanCollectionGift) {
+      boughtCollectionGifts = await this.buyGoldBeanCollectionGifts().catch((e) => {
+        this.log(`购买金豆豆藏品礼包失败: ${e.message}`, 'WARN');
+        return 0;
+      });
+    }
+    if (CONFIG.farm.autoOpenGoldBeanCollectionGift) {
+      await this.openGoldBeanCollectionGifts(boughtCollectionGifts > 0).catch((e) =>
+        this.log(`开启金豆豆藏品礼包失败: ${e.message}`, 'WARN')
+      );
+    }
     if (CONFIG.farm.autoBuySeed) {
       await this.runMysteryShop().catch((e) => this.log(`神秘商人检查失败: ${e.message}`, 'WARN'));
       await this.runRareShop().catch((e) => this.log(`稀有商店检查失败: ${e.message}`, 'WARN'));
@@ -112,7 +130,6 @@ export class DailyActions {
     const bag = await this.client.call(ITEM_SVC, 'Bag', {});
     const items = getBagItems(bag);
     const toSell = [];
-    const names = [];
 
     for (const it of items) {
       const id = Number(it.id || 0);
@@ -120,27 +137,35 @@ export class DailyActions {
       if (id <= 0 || count <= 0 || id === 7001 || isLocked(it)) continue; // 7001=牧草保留
       if (CONFIG.farm.autoQingMei && id === 40017) continue; // 40017=黑布林果实留给「琼酿换万金」酿造
       if (!isFruitItemId(id)) continue;
+      if (it.show?.restriction?.text) continue; // 服务端明确标注限售的条目直接跳过
+
+      const info = getItemInfo(id);
+      const hasProtocolPrice = Number(it.show?.sell_price?.id || 0) > 0 && Number(it.show?.sell_price?.count || 0) > 0;
+      if (info && !hasProtocolPrice && !info.sells && !info.cond_sells) continue;
+
       const payload = { id, count };
-      const uid = Number(it.uid || 0);
-      if (uid > 0) payload.uid = uid;
-      toSell.push(payload);
-      names.push(`${getFruitName(id)}x${count}`);
+      const uidStr = it.uid != null ? String(it.uid).trim() : '';
+      if (uidStr && uidStr !== '0') payload.uid = uidStr;
+      toSell.push({ payload, label: `${getFruitName(id)}x${count}` });
     }
 
     if (toSell.length === 0) return 0;
 
     let soldCount = 0;
+    const soldNames = [];
     for (let i = 0; i < toSell.length; i += 15) {
       const batch = toSell.slice(i, i + 15);
       await this.guard.waitAction();
       try {
-        await this.client.call(ITEM_SVC, 'Sell', { items: batch });
+        await this.client.call(ITEM_SVC, 'Sell', { items: batch.map((x) => x.payload) });
         soldCount += batch.length;
+        soldNames.push(...batch.map((x) => x.label));
       } catch {
         for (const single of batch) {
           try {
-            await this.client.call(ITEM_SVC, 'Sell', { items: [single] });
+            await this.client.call(ITEM_SVC, 'Sell', { items: [single.payload] });
             soldCount += 1;
+            soldNames.push(single.label);
           } catch {
             // 跳过不可售条目
           }
@@ -149,7 +174,7 @@ export class DailyActions {
     }
 
     if (soldCount > 0) {
-      this.log(`[仓库] 自动出售果实: ${names.join('、')}`);
+      this.log(`[仓库] 自动出售果实: ${soldNames.join('、')}`);
     }
     return soldCount;
   }
@@ -370,6 +395,108 @@ export class DailyActions {
     this.markDoneToday('mall_free');
     if (bought > 0) this.log(`[福利] 已领取商城免费礼包 x${bought}`);
     return bought;
+  }
+
+  async buyGoldBeanCollectionGifts() {
+    const now = Date.now();
+    if (now - this.lastCollectionGiftBuyAt < PERIODIC_CHECK_MS) return 0;
+    this.lastCollectionGiftBuyAt = now;
+
+    const reply = await this.client.call(MALL_SVC, 'GetMallListBySlotType', {
+      slot_type: LIMITED_MALL_SLOT_TYPE,
+      is_manual_open: false,
+      global_scene_id: 1,
+    });
+    const goodsList = Array.isArray(reply?.goods_list) ? reply.goods_list : [];
+    const target = goodsList.find((g) => {
+      if (!g) return false;
+      const goodsId = Number(g.goods_id || 0);
+      const hasGiftReward = (g.reward_items || []).some(
+        (it) => Number(it?.id || 0) === GOLD_BEAN_COLLECTION_GIFT_ITEM_ID
+      );
+      return goodsId === GOLD_BEAN_COLLECTION_GOODS_ID || hasGiftReward;
+    });
+    if (!target) return 0;
+
+    // 严格校验币种必须是金豆豆 (1005)，绝不触碰钻石 (1004) 或点券 (1002)
+    if (Number(target.price?.id || 0) !== GOLD_BEAN_ITEM_ID) return 0;
+    if (target.is_available !== true || target.is_owned || target.ad_only || target.share?.share_only) {
+      return 0;
+    }
+
+    const limit = target.purchase_limit;
+    const limitMax = Number(limit?.limit_count || 0);
+    const boughtCount = Number(limit?.bought_count || 0);
+    if (limitMax <= 0) return 0;
+    const remaining = Math.max(0, limitMax - boughtCount);
+    if (remaining <= 0) return 0;
+
+    const nowSec = Math.floor(now / 1000);
+    const promoActive =
+      Number(target.discount_price || 0) > 0 &&
+      Number(target.promotion_start_time || 0) <= nowSec &&
+      nowSec < Number(target.promotion_end_time || 0);
+    const unitPrice = promoActive ? Number(target.discount_price) : Number(target.price?.count || 0);
+    if (unitPrice <= 0) return 0;
+
+    const bag = await this.client.call(ITEM_SVC, 'Bag', {});
+    const goldBeans = getBagItems(bag)
+      .filter((it) => Number(it?.id || 0) === GOLD_BEAN_ITEM_ID && !isLocked(it))
+      .reduce((sum, it) => sum + Math.max(0, Number(it?.count || 0)), 0);
+    const maxByBeans = Math.floor(goldBeans / unitPrice);
+    const toBuy = Math.min(remaining, maxByBeans);
+    if (toBuy <= 0) return 0;
+
+    await this.guard.waitAction();
+    const res = await this.client.call(MALL_SVC, 'Purchase', {
+      goods_id: Number(target.goods_id),
+      count: toBuy,
+    });
+    if (res?.success !== true) return 0;
+
+    const afterBought = Number(res?.purchase_limit?.bought_count || boughtCount + toBuy);
+    const afterLimit = Number(res?.purchase_limit?.limit_count || limitMax);
+    this.log(
+      `[商城] 已用金豆豆(${toBuy * unitPrice})购买金豆豆藏品礼包 x${toBuy}（本周已购 ${afterBought}/${afterLimit}）`
+    );
+    return toBuy;
+  }
+
+  async openGoldBeanCollectionGifts(force = false) {
+    const now = Date.now();
+    if (!force && now - this.lastCollectionGiftOpenAt < PERIODIC_CHECK_MS) return 0;
+    this.lastCollectionGiftOpenAt = now;
+
+    const bag = await this.client.call(ITEM_SVC, 'Bag', {});
+    const gifts = getBagItems(bag).filter(
+      (it) =>
+        Number(it?.id || 0) === GOLD_BEAN_COLLECTION_GIFT_ITEM_ID &&
+        !isLocked(it) &&
+        Number(it?.count || 0) > 0
+    );
+    if (gifts.length === 0) return 0;
+
+    let opened = 0;
+    for (const it of gifts) {
+      const count = Math.max(1, Number(it.count || 0));
+      await this.guard.waitAction();
+      try {
+        await this.client.call(ITEM_SVC, 'Use', {
+          item: {
+            id: GOLD_BEAN_COLLECTION_GIFT_ITEM_ID,
+            count,
+            uid: Number(it.uid || 0),
+          },
+        });
+        opened += count;
+      } catch {
+        // 背包变化或暂不可用时下次再试
+      }
+    }
+    if (opened > 0) {
+      this.log(`[仓库] 自动开启金豆豆藏品礼包 x${opened}`);
+    }
+    return opened;
   }
 
   async claimQQVipGift() {
