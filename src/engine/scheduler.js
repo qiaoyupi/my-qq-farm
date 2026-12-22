@@ -55,6 +55,19 @@ export class FarmScheduler {
       this.notify(`【QQ农场熔断】账号被踢下线，请重新抓包更新 code。原因: ${reason}`).catch(() => {});
     };
 
+    // 已登录会话被动断连（如 1006）：一次性 code 已被消耗，不能等下次唤醒再拿旧 code 重连触发 400
+    this.client.onDisconnect = ({ code, reason, wasOnline, diagnostics }) => {
+      if (!this.running || this.paused || this.guard.circuitOpen || !wasOnline) return;
+      this.guard.circuitOpen = true;
+      this.state = 'CIRCUIT_OPEN';
+      this.nextWakeAt = 0;
+      this.nextWakeReason = '';
+      if (this.timer) clearTimeout(this.timer);
+      const detail = `code=${code}${reason ? ` ${reason}` : ''} (${diagnostics})`;
+      this.log(`长连接被动断开（${detail}），原一次性 code 已失效，进入熔断等待新 code`, 'WARN');
+      this.notify(`【QQ农场断线】连接已断开，请重新抓包或等待 CodeHelper 同步新 code。原因: ${detail}`).catch(() => {});
+    };
+
     // 对齐源站 worker.ts：收到服务端 PendingGiftCountNotify 推送后立即领取同气连枝礼包
     this.client.onDogSkillGiftPending = (count) => {
       if (!this.running || this.paused || this.guard.circuitOpen || !CONFIG.farm.autoPetCare) return;

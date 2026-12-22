@@ -4,7 +4,7 @@ loadEnvFile();
 
 export const CONFIG = {
   serverUrl: process.env.FARM_SERVER_URL || 'wss://gate-obt.nqf.qq.com/prod/ws',
-  os: 'Android',
+  os: 'Windows',
   platform: 'qq',
   clientVersion: '1.18.2.25_20261218',
   heartbeatIntervalMs: 25000,

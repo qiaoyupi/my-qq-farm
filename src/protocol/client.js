@@ -19,8 +19,14 @@ export class FarmClient {
     this.pending = new Map();
     this.hbTimer = null;
     this.heartbeatMisses = 0;
+    this.connectedAt = 0;
+    this.lastInboundAt = 0;
+    this.lastHeartbeatAt = 0;
+    this.wasOnline = false;
+    this.intentionalClose = false;
     this.serverTimeOffsetMs = 0;
     this.onKickout = null;
+    this.onDisconnect = null;
     this.onDogSkillGiftPending = null;
     this.onLandsChanged = null;
     this.onFarmSocialEventsChanged = null;
@@ -96,6 +102,18 @@ export class FarmClient {
     return this.tsdk;
   }
 
+  getCloseDiagnostics(socket) {
+    const now = Date.now();
+    const ageSec = this.connectedAt ? Math.round((now - this.connectedAt) / 1000) : 0;
+    const inboundSec = this.lastInboundAt ? Math.round((now - this.lastInboundAt) / 1000) : 0;
+    const hbSec = this.lastHeartbeatAt ? Math.round((now - this.lastHeartbeatAt) / 1000) : 0;
+    const raw = socket?._socket;
+    const tcp = raw
+      ? `tcp[read=${Number(raw.bytesRead) || 0},write=${Number(raw.bytesWritten) || 0}]`
+      : 'tcp=n/a';
+    return `online=${ageSec}s, inbound=${inboundSec}s, hb=${hbSec}s, pending=${this.pending.size}, ${tcp}`;
+  }
+
   async connect() {
     if (!this.code) throw new Error('auth: missing code');
     await this.loadProto();
@@ -103,46 +121,92 @@ export class FarmClient {
 
     this.seq = 1;
     this.serverSeq = 0;
+    this.wasOnline = false;
+    this.intentionalClose = false;
+    this.connectedAt = 0;
+    this.lastInboundAt = 0;
+    this.lastHeartbeatAt = 0;
+    this.heartbeatMisses = 0;
     this.tokens.clear();
 
     const params = new URLSearchParams({
-      os: CONFIG.os || 'Android',
+      platform: CONFIG.platform,
+      os: CONFIG.os || 'Windows',
       ver: CONFIG.clientVersion,
       code: this.code,
-      platform: CONFIG.platform,
     });
     const url = `${CONFIG.serverUrl}?${params.toString()}`;
 
     await new Promise((resolve, reject) => {
-      this.ws = new WebSocket(url, {
+      let settled = false;
+      const socket = new WebSocket(url, {
+        handshakeTimeout: 20000,
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 MicroMessenger/7.0.20.1781(0x6700143B) NetType/WIFI MiniProgramEnv/Windows WindowsWechat/WMPF WindowsWechat(0x63090a13)',
           Origin: 'https://gate-obt.nqf.qq.com',
         },
       });
+      socket.binaryType = 'arraybuffer';
+      this.ws = socket;
 
-      this.ws.once('open', () => {
+      socket.once('open', () => {
+        if (this.ws !== socket) return;
+        try {
+          socket._socket?.setKeepAlive?.(true, 15000);
+        } catch {}
+        const now = Date.now();
+        this.connectedAt = now;
+        this.lastInboundAt = now;
+        this.lastHeartbeatAt = now;
         console.log('[WS] 连接建立成功');
+        settled = true;
         resolve();
       });
 
-      this.ws.on('message', (data) => this.handleMessage(data));
-
-      this.ws.on('close', (code, reason) => {
-        console.warn(`[WS] 连接关闭: ${code} ${reason.toString()}`);
-        this.cleanup();
+      socket.on('message', (data) => {
+        if (this.ws !== socket) return;
+        this.handleMessage(data);
       });
 
-      this.ws.once('error', (err) => {
+      socket.on('close', (code, reason) => {
+        if (this.ws !== socket) return;
+        const reasonStr = Buffer.isBuffer(reason) ? reason.toString('utf8') : String(reason || '');
+        const wasOnline = this.wasOnline;
+        const intentional = this.intentionalClose;
+        const diag = this.getCloseDiagnostics(socket);
+        console.warn(`[WS] 连接关闭: ${code}${reasonStr ? ` ${reasonStr}` : ''} (${diag})`);
+        this.ws = null;
+        this.wasOnline = false;
         this.cleanup();
-        reject(err);
+        if (!intentional && settled && typeof this.onDisconnect === 'function') {
+          this.onDisconnect({ code: Number(code) || 0, reason: reasonStr, wasOnline, diagnostics: diag });
+        }
+      });
+
+      socket.on('error', (err) => {
+        if (this.ws !== socket) return;
+        const msg = err?.message || String(err);
+        if (!settled) {
+          settled = true;
+          this.ws = null;
+          this.cleanup();
+          reject(err);
+        } else {
+          console.warn(`[WS] 底层错误: ${msg}`);
+        }
       });
     });
 
     await this.loginAndEnterScene();
-    this.startHeartbeat();
-    this.startAceRuntime();
+  }
+
+  async fetchUserSettings() {
+    try {
+      await this.call('gamepb.userpb.UserService', 'GetUserSettings', {}, 15000);
+    } catch {
+      // 忽略获取用户设置失败
+    }
   }
 
   async loginAndEnterScene() {
@@ -161,7 +225,7 @@ export class FarmClient {
       },
       share_key: '',
       game_scene_id: 1,
-    });
+    }, 20000);
 
     const basic = reply?.basic || {};
     this.gid = Number(basic.gid || 0);
@@ -194,6 +258,11 @@ export class FarmClient {
       }
     }
 
+    // 对齐源站 network.ts：PlayerLogin 成功后立即启动 ACE 与心跳，再同步用户设置并进入场景 1
+    this.wasOnline = true;
+    this.startAceRuntime();
+    this.startHeartbeat();
+    await this.fetchUserSettings();
     const sceneReply = await this.switchScene(1);
     console.log(`[WS] PlayerSceneLogin 成功: 场景=${sceneReply?.global_scene_id || 1}`);
   }
@@ -201,7 +270,7 @@ export class FarmClient {
   async switchScene(globalSceneId = 1) {
     const reply = await this.call('gamepb.globalscenepb.GlobalSceneService', 'PlayerSceneLogin', {
       global_scene_id: Number(globalSceneId) || 1,
-    });
+    }, 20000);
     if (reply?.server_time) {
       this.syncServerTime(reply.server_time);
     }
@@ -238,24 +307,30 @@ export class FarmClient {
   startHeartbeat() {
     this.stopHeartbeat();
     this.heartbeatMisses = 0;
+    this.lastHeartbeatAt = Date.now();
     this.hbTimer = setInterval(() => {
       if (!this.isConnected()) return;
       this.call('gamepb.userpb.UserService', 'Heartbeat', {
         gid: this.gid,
         client_version: CONFIG.clientVersion,
         field_3: 0,
-      })
+      }, 20000)
         .then((hbReply) => {
           this.heartbeatMisses = 0;
+          this.lastHeartbeatAt = Date.now();
           if (hbReply?.server_time) {
             this.syncServerTime(hbReply.server_time);
           }
         })
         .catch((e) => {
+          if (!this.isConnected()) return;
           this.heartbeatMisses += 1;
-          console.warn(`[WS] 心跳失败 (${this.heartbeatMisses}/3): ${e.message}`);
-          if (this.heartbeatMisses >= 3) {
-            console.warn('[WS] 连续 3 次心跳失败，判定为僵尸连接，主动关闭等待重连');
+          const inboundSilenceMs = Math.max(0, Date.now() - (this.lastInboundAt || 0));
+          console.warn(
+            `[WS] 心跳失败 (${this.heartbeatMisses}/5, inbound=${Math.round(inboundSilenceMs / 1000)}s): ${e.message}`
+          );
+          if (this.heartbeatMisses >= 5 && inboundSilenceMs > 30000) {
+            console.warn('[WS] 连续 5 次心跳失败且超过 30 秒无入站数据，判定为僵尸连接并断开');
             this.close();
           }
         });
@@ -406,6 +481,7 @@ export class FarmClient {
 
   handleMessage(rawData) {
     try {
+      this.lastInboundAt = Date.now();
       const GateMessage = this.root.lookupType('gatepb.Message');
       const msg = GateMessage.decode(new Uint8Array(rawData));
 
@@ -552,6 +628,10 @@ export class FarmClient {
     this.stopHeartbeat();
     this.stopAceRuntime();
     this.tokens.clear();
+    if (this.tsdk) {
+      this.tsdk.destroy();
+      this.tsdk = null;
+    }
     for (const [, entry] of this.pending) {
       clearTimeout(entry.timer);
       entry.reject(new Error('connection closed'));
@@ -560,16 +640,15 @@ export class FarmClient {
   }
 
   close() {
+    this.intentionalClose = true;
+    this.wasOnline = false;
     this.cleanup();
-    if (this.tsdk) {
-      this.tsdk.destroy();
-      this.tsdk = null;
-    }
     if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {}
+      const socket = this.ws;
       this.ws = null;
+      try {
+        socket.close();
+      } catch {}
     }
   }
 }
