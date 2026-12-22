@@ -4,4 +4,5 @@ node_modules/
 .ref-tmp/
 logs/*.log
 qq-farm-bot-li
+qq-farm-code-helper
 data/tsdk/

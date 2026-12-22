@@ -13,6 +13,15 @@ export const CONFIG = {
   hotReloadPort: Number(process.env.HOT_RELOAD_PORT || 18080),
   hotReloadToken: process.env.HOT_RELOAD_TOKEN || '',
 
+  // QQFarmCodeHelper 兼容同步配置（单账号实例默认开箱即用）
+  codeHelper: {
+    accountId: process.env.HELPER_ACCOUNT_ID || 'default',
+    accountName: process.env.HELPER_ACCOUNT_NAME || 'QQ农场',
+    uin: process.env.HELPER_UIN || process.env.HELPER_QQ || '',
+    username: process.env.HELPER_USERNAME || 'admin',
+    password: process.env.HELPER_PASSWORD || '',
+  },
+
   farm: {
     // 核心种收
     autoHarvest: true,

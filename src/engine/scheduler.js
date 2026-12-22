@@ -7,6 +7,10 @@ import { PetActions } from './petActions.js';
 import { TravelActions } from './travelActions.js';
 import { QingMeiActions } from './qingmeiActions.js';
 
+function randBetween(minMs, maxMs) {
+  return minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs + 1));
+}
+
 export class FarmScheduler {
   constructor({ client, actions, guard, notify }) {
     this.client = client;
@@ -25,16 +29,26 @@ export class FarmScheduler {
 
     this.state = 'INIT';
     this.nextWakeAt = 0;
+    this.nextWakeReason = '';
     this.lastRunAt = 0;
     this.lastLandCount = 0;
     this.logSeq = 0;
     this.nightCategoryIdx = 0;
     this.nextNightCategoryAt = 0;
 
+    // 多模块独立调度时间表（对齐源站：农田、牧场、好友、日常各自独立到期，取最早唤醒）
+    this.nextFarmAt = 0;
+    this.nextFarmMatureAt = Infinity;
+    this.nextRanchAt = 0;
+    this.nextFriendAt = 0;
+    this.nextDailyAt = 0;
+    this.initialRunDone = false;
+
     this.client.onKickout = (reason) => {
       this.guard.circuitOpen = true;
       this.state = 'CIRCUIT_OPEN';
       this.nextWakeAt = 0;
+      this.nextWakeReason = '';
       if (this.timer) clearTimeout(this.timer);
       this.client.close();
       this.notify(`【QQ农场熔断】账号被踢下线，请重新抓包更新 code。原因: ${reason}`).catch(() => {});
@@ -46,6 +60,15 @@ export class FarmScheduler {
     writeLog(msg, level);
   }
 
+  resetModuleSchedules() {
+    this.nextFarmAt = 0;
+    this.nextFarmMatureAt = Infinity;
+    this.nextRanchAt = 0;
+    this.nextFriendAt = 0;
+    this.nextDailyAt = 0;
+    this.nextNightCategoryAt = 0;
+  }
+
   getStatus() {
     return {
       state: this.state,
@@ -55,6 +78,12 @@ export class FarmScheduler {
       circuitOpen: this.guard.circuitOpen,
       consecErrors: this.guard.consecErrors,
       nextWakeAt: this.nextWakeAt,
+      nextWakeReason: this.nextWakeReason,
+      nextChecks: {
+        farm: Number.isFinite(this.nextFarmAt) && this.nextFarmAt > 0 ? this.nextFarmAt : 0,
+        ranch: Number.isFinite(this.nextRanchAt) && this.nextRanchAt > 0 ? this.nextRanchAt : 0,
+        friend: Number.isFinite(this.nextFriendAt) && this.nextFriendAt > 0 ? this.nextFriendAt : 0,
+      },
       lastRunAt: this.lastRunAt,
       lastLandCount: this.lastLandCount,
       hasCode: Boolean(this.client.code),
@@ -72,12 +101,15 @@ export class FarmScheduler {
   start() {
     this.running = true;
     this.paused = false;
+    this.resetModuleSchedules();
     this.tick();
   }
 
   stop() {
     this.running = false;
     this.state = 'STOPPED';
+    this.nextWakeAt = 0;
+    this.nextWakeReason = '';
     if (this.timer) clearTimeout(this.timer);
     this.client.close();
   }
@@ -88,9 +120,11 @@ export class FarmScheduler {
       if (this.timer) clearTimeout(this.timer);
       this.state = 'PAUSED';
       this.nextWakeAt = 0;
+      this.nextWakeReason = '';
       this.log('已手动暂停挂机（保持长连接心跳，停止农场操作）');
     } else {
       this.log('已恢复挂机，准备执行巡检');
+      this.resetModuleSchedules();
       this.tick();
     }
   }
@@ -104,8 +138,8 @@ export class FarmScheduler {
       this.log('当前处于熔断状态，请先更新 code', 'WARN');
       return;
     }
-    this.log('收到手动巡检指令，立即执行');
-    this.nextNightCategoryAt = 0;
+    this.log('收到手动巡检指令，立即执行全模块巡检');
+    this.resetModuleSchedules();
     if (this.timer) clearTimeout(this.timer);
     this.tick();
   }
@@ -117,7 +151,8 @@ export class FarmScheduler {
     this.client.setCode(newCode);
     this.client.close();
     this.paused = false;
-    this.nextNightCategoryAt = 0;
+    this.initialRunDone = false;
+    this.resetModuleSchedules();
     if (this.running) this.tick();
   }
 
@@ -131,7 +166,6 @@ export class FarmScheduler {
     let opCount = 0;
     let mutated = false;
 
-    // 1. 可选：自动解锁 / 升级土地（模拟手动点击，每块间隔约 1.6 秒）
     if (CONFIG.farm.autoUnlockUpgradeLand) {
       for (const l of allLands) {
         if (!l.unlocked && l.couldUnlock) {
@@ -148,7 +182,6 @@ export class FarmScheduler {
       }
     }
 
-    // 2. 收获 -> 铲除 -> 预选/买种 -> 种植 -> 施肥 -> 照料
     let emptyCount = 0;
     for (const land of lands) {
       if (CONFIG.farm.autoHarvest && land.isMature) {
@@ -206,7 +239,6 @@ export class FarmScheduler {
             if (fert) opCount++;
           }
         } catch (e) {
-          // 单块地种植失败（如金币不足）仅记录告警，不中断整轮巡检、不断开长连接
           this.log(`[农田] 地块 #${land.id} 种植跳过: ${e.message}`, 'WARN');
           chosenSeedId = 0;
         }
@@ -229,7 +261,54 @@ export class FarmScheduler {
       this.lastLandCount = lands.length;
     }
 
-    return { lands, opCount };
+    let earliestMatureMs = Infinity;
+    const now = Date.now();
+    for (const land of lands) {
+      if (land.matureAtMs > now && land.matureAtMs < earliestMatureMs) {
+        earliestMatureMs = land.matureAtMs;
+      }
+    }
+    this.nextFarmMatureAt = earliestMatureMs;
+
+    return { lands, opCount, earliestMatureMs };
+  }
+
+  pickNextDaytimeWake(now) {
+    const candidates = [];
+
+    const farmIsMature = Number.isFinite(this.nextFarmMatureAt) && this.nextFarmAt <= this.nextFarmMatureAt + 15_000;
+    candidates.push({
+      at: this.nextFarmAt || now + 90_000,
+      reason: farmIsMature ? '农田成熟' : '农田巡查',
+    });
+
+    if (this.ranch.isUnlocked() && (CONFIG.farm.autoRanch || CONFIG.farm.stealFriendRanch)) {
+      const ranchIsMature =
+        Number.isFinite(this.ranch.nextActionAtMs) && this.nextRanchAt <= this.ranch.nextActionAtMs + 15_000;
+      candidates.push({
+        at: this.nextRanchAt || now + 180_000,
+        reason: ranchIsMature ? '牧场成熟' : '牧场巡查',
+      });
+    }
+
+    if (CONFIG.farm.autoAcceptFriends || CONFIG.farm.helpFriends || CONFIG.farm.stealFriends) {
+      candidates.push({
+        at: this.nextFriendAt || now + 120_000,
+        reason: '好友巡查',
+      });
+    }
+
+    candidates.push({
+      at: this.nextDailyAt || now + 300_000,
+      reason: '日常/活动',
+    });
+
+    candidates.sort((a, b) => a.at - b.at);
+    const chosen = candidates[0];
+    return {
+      waitMs: Math.max(15_000, chosen.at - now),
+      reason: chosen.reason,
+    };
   }
 
   async tick() {
@@ -238,6 +317,7 @@ export class FarmScheduler {
     if (this.guard.circuitOpen) {
       this.state = 'CIRCUIT_OPEN';
       this.nextWakeAt = 0;
+      this.nextWakeReason = '';
       this.log('当前处于熔断状态，等待热更新 code...', 'WARN');
       return;
     }
@@ -246,20 +326,21 @@ export class FarmScheduler {
     if (sleepMs > 0) {
       this.state = 'NIGHT_SLEEP';
       this.log(`进入夜间休眠（保持长连接心跳，停止操作），约 ${Math.round(sleepMs / 60000)} 分钟后唤醒`);
-      this.scheduleNext(sleepMs);
+      this.scheduleNext(sleepMs, '夜间休眠结束');
       return;
     }
 
     const isNight = this.guard.isNightWindow();
     if (isNight && this.nextNightCategoryAt > Date.now()) {
       this.state = 'SLEEPING';
-      this.scheduleNext(Math.max(5_000, this.nextNightCategoryAt - Date.now()));
+      this.scheduleNext(Math.max(5_000, this.nextNightCategoryAt - Date.now()), '夜间轮转');
       return;
     }
 
     try {
       this.state = 'WORKING';
       this.nextWakeAt = 0;
+      this.nextWakeReason = '';
 
       if (!this.client.isConnected()) {
         this.log('正在连接农场 WebSocket...');
@@ -267,39 +348,76 @@ export class FarmScheduler {
       }
 
       if (!isNight) {
-        // 白天：5 大类正常顺序集中完成，单次操作仅保留约 1.6 秒拟人间隔
+        // 白天：按模块独立到期时间调度（农田 1.5~2m 或作物成熟、牧场 3~4m 或动物成熟、好友 2~3m、日常 5m）
         this.nightCategoryIdx = 0;
         this.nextNightCategoryAt = 0;
 
-        const { lands, opCount } = await this.runFarmCategory();
-        await this.daily.runRoutine();
-        await this.qingmei.runRoutine();
-        await this.ranch.runRoutine();
-        await this.pets.runRoutine();
-        await this.travel.runRoutine();
-        await this.friends.runRoutine();
+        const now = Date.now();
+        const beforeLogSeq = this.logSeq;
+        let farmOpCount = 0;
 
-        let earliestMatureMs = Infinity;
-        for (const land of lands) {
-          if (land.matureAtMs > Date.now() && land.matureAtMs < earliestMatureMs) {
-            earliestMatureMs = land.matureAtMs;
+        // 1. 自家农田（周期巡查杂草/虫害/浇水，或在作物成熟点精准唤醒收获）
+        if (now >= this.nextFarmAt) {
+          const { opCount, earliestMatureMs } = await this.runFarmCategory();
+          farmOpCount = opCount;
+          const afterFarm = Date.now();
+          const pollAt = afterFarm + randBetween(90_000, 120_000);
+          const matureAt =
+            earliestMatureMs < Infinity
+              ? Math.max(afterFarm + 15_000, earliestMatureMs + randBetween(5_000, 15_000))
+              : Infinity;
+          this.nextFarmAt = Math.min(pollAt, matureAt);
+        }
+
+        // 2. 日常 / 活动 / 宠物 / 旅行（各子模块自带每日或 10~30 分钟冷却，到期才发包）
+        if (now >= this.nextDailyAt) {
+          await this.daily.runRoutine();
+          await this.qingmei.runRoutine();
+          await this.pets.runRoutine();
+          await this.travel.runRoutine();
+          this.nextDailyAt = Date.now() + 5 * 60 * 1000;
+        }
+
+        // 3. 牧场（清理粑粑/蚊子、收获、培育所、集市、补草、喂罐头、好友牧场）
+        if (this.ranch.isUnlocked() && (CONFIG.farm.autoRanch || CONFIG.farm.stealFriendRanch)) {
+          if (now >= this.nextRanchAt) {
+            await this.ranch.runRoutine(true);
+            const afterRanch = Date.now();
+            const pollAt = afterRanch + randBetween(180_000, 240_000);
+            const matureAt =
+              Number.isFinite(this.ranch.nextActionAtMs) && this.ranch.nextActionAtMs > afterRanch
+                ? Math.max(afterRanch + 20_000, this.ranch.nextActionAtMs + randBetween(5_000, 15_000))
+                : Infinity;
+            this.nextRanchAt = Math.min(pollAt, matureAt);
           }
+        } else {
+          this.nextRanchAt = Infinity;
+        }
+
+        // 4. 好友农场（帮浇水/除草/除虫 + 偷成熟作物）
+        if (CONFIG.farm.autoAcceptFriends || CONFIG.farm.helpFriends || CONFIG.farm.stealFriends) {
+          if (now >= this.nextFriendAt) {
+            await this.friends.runRoutine(true);
+            this.nextFriendAt = Date.now() + randBetween(120_000, 180_000);
+          }
+        } else {
+          this.nextFriendAt = Infinity;
         }
 
         this.guard.recordSuccess();
         this.lastRunAt = Date.now();
 
-        let waitMs =
-          earliestMatureMs === Infinity
-            ? 15 * 60 * 1000
-            : Math.max(30_000, earliestMatureMs - Date.now());
-        waitMs += this.guard.getWakeupDelayMs();
-
+        const { waitMs, reason } = this.pickNextDaytimeWake(Date.now());
         this.state = 'SLEEPING';
-        this.log(
-          `本轮完成（共 ${lands.length} 块地，执行 ${opCount} 次田间操作），下次唤醒: ${new Date(Date.now() + waitMs).toLocaleTimeString()}`
-        );
-        this.scheduleNext(waitMs);
+        const wakeTimeStr = new Date(Date.now() + waitMs).toLocaleTimeString();
+
+        if (!this.initialRunDone || farmOpCount > 0 || this.logSeq > beforeLogSeq) {
+          this.initialRunDone = true;
+          this.log(
+            `本轮巡查完成（${this.lastLandCount} 块地${farmOpCount > 0 ? `，田间操作 ${farmOpCount} 次` : ''}），下次唤醒: ${wakeTimeStr}（${reason}）`
+          );
+        }
+        this.scheduleNext(waitMs, reason);
         return;
       }
 
@@ -370,37 +488,21 @@ export class FarmScheduler {
         this.log(
           `[夜间按类隔离] 已完成【${executedName}】，下一类操作将在 ${this.guard.formatDelay(delayMs)} 后执行`
         );
-        this.scheduleNext(delayMs);
+        this.scheduleNext(delayMs, '夜间轮转');
         return;
       }
 
-      // 所有类别本轮都无事可做，按正常成熟时间 + 夜间 2~5 分钟随机延迟等待
-      const allLands = await this.actions.fetchLands();
-      const lands = allLands.filter((l) => l.unlocked);
-      this.lastLandCount = lands.length;
-      let earliestMatureMs = Infinity;
-      for (const land of lands) {
-        if (land.matureAtMs > Date.now() && land.matureAtMs < earliestMatureMs) {
-          earliestMatureMs = land.matureAtMs;
-        }
-      }
-      let waitMs =
-        earliestMatureMs === Infinity
-          ? 15 * 60 * 1000
-          : Math.max(30_000, earliestMatureMs - Date.now());
-      waitMs += this.guard.getNightDelayMs();
+      // 夜间无待办时，最多 5 分钟后再次轮查（兼顾农田/牧场/好友）
+      const delayMs = this.guard.getNightDelayMs();
       this.nextNightCategoryAt = 0;
-
       this.state = 'SLEEPING';
-      this.log(
-        `[夜间低频] 本轮无待办操作，下次唤醒: ${new Date(Date.now() + waitMs).toLocaleTimeString()}`
-      );
-      this.scheduleNext(waitMs);
+      this.scheduleNext(delayMs, '夜间低频巡查');
     } catch (err) {
       this.log(`作业异常: ${err.message}`, 'ERROR');
       if (this.guard.shouldTrip(err, this.client.isConnected())) {
         this.state = 'CIRCUIT_OPEN';
         this.nextWakeAt = 0;
+        this.nextWakeReason = '';
         this.client.close();
         await this.notify(`【QQ农场熔断】请重新抓包更新 code。原因: ${err.message}`);
         return;
@@ -408,13 +510,14 @@ export class FarmScheduler {
       const backoff = this.guard.getBackoffMs();
       this.state = 'SLEEPING';
       this.log(`普通异常，${Math.round(backoff / 1000)} 秒后退避重试`, 'WARN');
-      this.scheduleNext(backoff);
+      this.scheduleNext(backoff, '异常退避重试');
     }
   }
 
-  scheduleNext(ms) {
+  scheduleNext(ms, reason = '') {
     if (this.timer) clearTimeout(this.timer);
     this.nextWakeAt = Date.now() + ms;
+    this.nextWakeReason = reason;
     this.timer = setTimeout(() => this.tick(), ms);
   }
 }

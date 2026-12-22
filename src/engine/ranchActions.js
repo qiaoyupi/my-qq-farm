@@ -141,6 +141,7 @@ export class RanchActions {
     this.lastRunAt = 0;
     this.lastFriendRanchAt = 0;
     this.lastBookCheckAt = 0;
+    this.nextActionAtMs = Infinity;
     this.doneDates = new Map();
   }
 
@@ -156,12 +157,34 @@ export class RanchActions {
     return Array.isArray(this.client.unlockedSceneIds) && this.client.unlockedSceneIds.includes(2);
   }
 
-  async runRoutine() {
+  updateNextActionAt(facilities) {
+    const nowMs = Date.now();
+    let earliest = Infinity;
+    for (const f of facilities || []) {
+      if (Number(f?.state) !== 1) continue;
+      const upgEnd = normalizeTimeMs(f?.upgrade_end_time);
+      if (Number(f?.upgrade_state || 0) > 0 && upgEnd > nowMs && upgEnd < earliest) {
+        earliest = upgEnd;
+      }
+      for (const a of f?.ranch?.animals || []) {
+        const matureAt = normalizeTimeMs(a?.mature_ready_at_ms);
+        const deliverAt = normalizeTimeMs(a?.delivering_until_ms);
+        if (matureAt > nowMs && matureAt < earliest) earliest = matureAt;
+        if (deliverAt > nowMs && deliverAt < earliest) earliest = deliverAt;
+      }
+    }
+    this.nextActionAtMs = earliest;
+  }
+
+  async runRoutine(force = false) {
     if (!this.isUnlocked()) return;
     const now = Date.now();
-    const shouldRunOwn = CONFIG.farm.autoRanch && now - this.lastRunAt >= 5 * 60 * 1000;
+    const shouldRunOwn =
+      CONFIG.farm.autoRanch &&
+      (force || now >= this.nextActionAtMs || now - this.lastRunAt >= 3 * 60 * 1000);
     const shouldStealFriends =
-      CONFIG.farm.stealFriendRanch && now - this.lastFriendRanchAt >= FRIEND_SCAN_INTERVAL_MS;
+      CONFIG.farm.stealFriendRanch &&
+      (force || now - this.lastFriendRanchAt >= FRIEND_SCAN_INTERVAL_MS);
     if (!shouldRunOwn && !shouldStealFriends) return;
 
     let entered = false;
@@ -469,6 +492,7 @@ export class RanchActions {
       }
     }
 
+    this.updateNextActionAt(facilities);
     if (ops > 0) {
       this.log(`[牧场] 本轮牧场巡查完成，共执行 ${ops} 次操作`);
     }

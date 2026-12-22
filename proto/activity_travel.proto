@@ -134,12 +134,20 @@ message ActivityData {
     ActivityBodyGrowthFund growth_fund = 122;
 }
 
+message ActivityWindow {
+    int64 id = 1;
+    string name = 2;
+    int64 begin_time = 3;
+    int64 end_time = 4;
+}
+
 message ActivityListRequest {
     int32 game_scene_id = 1;
 }
 
 message ActivityListReply {
     repeated ActivityData activities = 1;
+    repeated ActivityWindow activity_windows = 2;
 }
 
 message ActivityOperateReply {

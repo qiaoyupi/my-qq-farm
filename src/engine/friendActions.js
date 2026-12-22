@@ -5,7 +5,7 @@ const FRIEND_SVC = 'gamepb.friendpb.FriendService';
 const VISIT_SVC = 'gamepb.visitpb.VisitService';
 const PLANT_SVC = 'gamepb.plantpb.PlantService';
 const PHASE_MATURE = 6;
-const SCAN_INTERVAL_MS = 10 * 60 * 1000;
+const SCAN_INTERVAL_MS = 2 * 60 * 1000;
 
 function toMs(ts) {
   const n = Number(ts || 0);
@@ -30,12 +30,12 @@ export class FriendActions {
     this.lastRunAt = 0;
   }
 
-  async runRoutine() {
+  async runRoutine(force = false) {
     if (!CONFIG.farm.autoAcceptFriends && !CONFIG.farm.helpFriends && !CONFIG.farm.stealFriends) {
       return;
     }
 
-    if (Date.now() - this.lastRunAt < SCAN_INTERVAL_MS) return;
+    if (!force && Date.now() - this.lastRunAt < SCAN_INTERVAL_MS) return;
     this.lastRunAt = Date.now();
 
     if (CONFIG.farm.autoAcceptFriends) {
