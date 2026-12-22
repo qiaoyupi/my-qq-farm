@@ -97,19 +97,23 @@ export class FarmActions {
     return parsed;
   }
 
-  async harvest(landId) {
-    console.log(`[Action] 收获地块 #${landId}`);
+  async harvest(landIds) {
+    const ids = Array.isArray(landIds) ? landIds : [landIds];
+    if (!ids.length) return null;
+    console.log(`[Action] 收获地块 ${ids.length > 1 ? `(${ids.length} 块)` : `#${ids[0]}`}`);
     return this.client.call(PLANT_SVC, 'Harvest', {
-      land_ids: [landId],
+      land_ids: ids,
       host_gid: this.client.gid || 0,
-      is_all: false,
+      is_all: ids.length > 1,
     });
   }
 
-  async clear(landId) {
-    console.log(`[Action] 铲除枯萎地块 #${landId}`);
+  async clear(landIds) {
+    const ids = Array.isArray(landIds) ? landIds : [landIds];
+    if (!ids.length) return null;
+    console.log(`[Action] 铲除枯萎地块 ${ids.length > 1 ? `(${ids.length} 块)` : `#${ids[0]}`}`);
     return this.client.call(PLANT_SVC, 'RemovePlant', {
-      land_ids: [landId],
+      land_ids: ids,
     });
   }
 
@@ -235,13 +239,15 @@ export class FarmActions {
     return seedId;
   }
 
-  async fertilize(landId) {
+  async fertilize(landIds) {
+    const ids = Array.isArray(landIds) ? landIds : [landIds];
+    if (!ids.length) return null;
     const fertilizerId = Number(CONFIG.farm.fertilizerId || 1011);
     if (this.isFertilizerEmpty(fertilizerId)) return null;
     try {
-      console.log(`[Action] 施肥地块 #${landId}`);
+      console.log(`[Action] 施肥地块 ${ids.length > 1 ? `(${ids.length} 块)` : `#${ids[0]}`}`);
       return await this.client.call(PLANT_SVC, 'Fertilize', {
-        land_ids: [landId],
+        land_ids: ids,
         fertilizer_id: fertilizerId,
       });
     } catch (e) {
@@ -258,32 +264,41 @@ export class FarmActions {
     }
   }
 
-  async care(land, socialEventItemIds = []) {
+  async careBatch(waterIds = [], weedIds = [], insectIds = [], socialEventItemIds = []) {
     const hostGid = this.client.gid || 0;
-    if (land.needsWater) {
-      console.log(`[Action] 浇水地块 #${land.id}`);
-      await this.client.call(PLANT_SVC, 'WaterLand', { land_ids: [land.id], host_gid: hostGid });
+    if (waterIds.length > 0) {
+      console.log(`[Action] 批量浇水 (${waterIds.length} 块)`);
+      await this.client.call(PLANT_SVC, 'WaterLand', { land_ids: waterIds, host_gid: hostGid });
     }
-    if (land.needsWeed || land.needsInsect || socialEventItemIds.length > 0) {
-      console.log(`[Action] 务农(除草/除虫)地块 #${land.id}`);
+    const farmIds = Array.from(new Set([...weedIds, ...insectIds]));
+    if (farmIds.length > 0 || socialEventItemIds.length > 0) {
+      console.log(`[Action] 批量务农(除草/除虫) (${farmIds.length} 块)`);
       try {
         await this.client.call(PLANT_SVC, 'Farming', {
-          land_ids: [land.id],
+          land_ids: farmIds,
           host_gid: hostGid,
           field_3: 0,
           field_4: 0,
           social_event_item_ids: socialEventItemIds,
         });
       } catch {
-        // 兼容旧版分开调用
-        if (land.needsWeed) {
-          await this.client.call(PLANT_SVC, 'WeedOut', { land_ids: [land.id], host_gid: hostGid });
+        if (weedIds.length > 0) {
+          await this.client.call(PLANT_SVC, 'WeedOut', { land_ids: weedIds, host_gid: hostGid });
         }
-        if (land.needsInsect) {
-          await this.client.call(PLANT_SVC, 'Insecticide', { land_ids: [land.id], host_gid: hostGid });
+        if (insectIds.length > 0) {
+          await this.client.call(PLANT_SVC, 'Insecticide', { land_ids: insectIds, host_gid: hostGid });
         }
       }
     }
+  }
+
+  async care(land, socialEventItemIds = []) {
+    return this.careBatch(
+      land.needsWater ? [land.id] : [],
+      land.needsWeed ? [land.id] : [],
+      land.needsInsect ? [land.id] : [],
+      socialEventItemIds
+    );
   }
 
   async unlockLand(landId) {

@@ -514,8 +514,10 @@
           document.getElementById('cfgStealFriends').checked = Boolean(f.stealFriends);
           document.getElementById('cfgStealFriendRanch').checked = Boolean(f.stealFriendRanch);
           document.getElementById('cfgSeedId').value = Number(f.defaultSeedId || 0);
-          document.getElementById('cfgSleepStart').value = d.config.risk.sleepStartHour;
-          document.getElementById('cfgSleepEnd').value = d.config.risk.sleepEndHour;
+          if (d.config.risk) {
+            document.getElementById('cfgSleepStart').value = d.config.risk.sleepStartHour;
+            document.getElementById('cfgSleepEnd').value = d.config.risk.sleepEndHour;
+          }
           syncCfgToggleHint();
         }
       } catch (e) {

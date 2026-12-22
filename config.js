@@ -64,16 +64,17 @@ export const CONFIG = {
   },
 
   risk: {
-    enableNightSleep: false, // 关闭夜间休眠；夜间改为按操作类别隔离低频运行
-    sleepStartHour: 1,       // 夜间低频时段开始（凌晨 1:00）
-    sleepEndHour: 7,         // 夜间低频时段结束（早上 7:00）
-    actionMinMs: 3000,       // 单次操作最小间隔 3 秒
-    actionMaxMs: 5000,       // 单次操作最大间隔 5 秒（3~5 秒随机）
-    wakeupMinDelaySec: 20,   // 白天成熟后最少等 20 秒再收
-    wakeupMaxDelaySec: 180,  // 白天成熟后最多等 3 分钟再收
-    nightDelayMinSec: 120,   // 夜间时段（1:00~7:00）不同类别操作之间的最小间隔 2 分钟
-    nightDelayMaxSec: 300,   // 夜间时段（1:00~7:00）不同类别操作之间的最大间隔 5 分钟
-    maxConsecErrors: 3,      // 连续报错 3 次触发熔断
+    sleepStartHour: 1,         // 夜间低频时段开始（凌晨 1:00）
+    sleepEndHour: 7,           // 夜间低频时段结束（早上 7:00）
+    actionMinMs: 150,          // 同类操作内部间隔（对齐源站 100~300ms 连贯节奏）
+    actionMaxMs: 300,
+    categoryGapMinMs: 1500,    // 不同操作种类/模块之间的安全间隔（对齐源站 automation-lock 1500ms）
+    categoryGapMaxMs: 2500,
+    nightIntervalMinSec: 1200, // 夜间集中巡查最小间隔 20 分钟
+    nightIntervalMaxSec: 1800, // 夜间集中巡查最大间隔 30 分钟
+    wakeupMinDelaySec: 20,     // 成熟后最少等 20 秒再收
+    wakeupMaxDelaySec: 180,    // 成熟后最多等 3 分钟再收
+    maxConsecErrors: 3,        // 连续报错 3 次触发熔断
   },
 
   notifyWebhookUrl: process.env.NOTIFY_WEBHOOK || '',
