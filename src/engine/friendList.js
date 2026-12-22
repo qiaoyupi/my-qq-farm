@@ -53,6 +53,10 @@ function getAllKnownGids(selfGid = 0) {
   return normalizeGids([...fromConfig, ...fromDisk], selfGid);
 }
 
+export function recordKnownFriendGids(newGids, selfGid = 0, logFn = null, source = '') {
+  return mergeAndPersistGids(newGids, selfGid, logFn, source);
+}
+
 function mergeAndPersistGids(newGids, selfGid = 0, logFn = null, source = '') {
   const before = getAllKnownGids(selfGid);
   const merged = normalizeGids([...before, ...newGids], selfGid);

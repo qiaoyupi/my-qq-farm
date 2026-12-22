@@ -6,16 +6,54 @@ import { fetchFriends } from './friendList.js';
 const ANIMAL_SVC = 'gamepb.animalpb.AnimalService';
 const RANCH_SVC = 'gamepb.animalpb.RanchService';
 const RANCH_LAB_SVC = 'gamepb.ranchlabpb.RanchLabService';
+const RANCH_DECOR_SVC = 'gamepb.ranchdecorpb.RanchDecorService';
 const HOMESTEAD_SVC = 'gamepb.homesteadpb.HomesteadService';
 const FEED_SVC = 'gamepb.homesteadpb.FeedMachineService';
 const ITEM_SVC = 'gamepb.itempb.ItemService';
 const SHOP_SVC = 'gamepb.shoppb.ShopService';
+const MALL_SVC = 'gamepb.mallpb.MallService';
+const SHARE_SVC = 'gamepb.sharepb.ShareService';
+const ILLUSTRATED_SVC = 'gamepb.illustratedpb.IllustratedService';
 const TASK_SVC = 'gamepb.taskpb.TaskService';
 const VISIT_SVC = 'gamepb.visitpb.VisitService';
+
 const FRIEND_SCAN_INTERVAL_MS = 10 * 60 * 1000;
+const BOOK_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 const LAB_FACILITY_ID = 8001001;
 const LAB_REQUIRED_LEVEL = 26;
 const LAB_PINE_CONE_COST = 1000;
+const RANCH_BENEFIT_GOODS_ID = 2013;
+const RANCH_SHARE_ID = 102;
+const RANCH_SHARE_DOC_ID = 2101;
+const DECOR_LIMIT = 3;
+const RANCH_MARKET_SHOP_ID = 7;
+const POOP_ITEM_ID = 7002; // 牧场粑粑（仅用于在集市兑换有机化肥）
+const PINE_CONE_ITEM_ID = 1008; // 松果（全部保留给动物培育所，绝不卖出、绝不在集市花掉）
+const POOP_EXCHANGE_REWARDS = [80012, 80011]; // 优先 4 小时有机化肥，其次 1 小时有机化肥
+
+const NORMAL_CAN_SECS = new Map([
+  [80021, 3600],
+  [80022, 14400],
+  [80023, 28800],
+  [80024, 43200],
+]);
+const ORGANIC_CAN_SECS = new Map([
+  [80031, 3600],
+  [80032, 14400],
+  [80033, 28800],
+  [80034, 43200],
+]);
+
+function todayKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function normalizeTimeMs(v) {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return n < 100_000_000_000 ? n * 1000 : n;
+}
 
 function loadAnimalTables() {
   const animalMap = new Map();
@@ -101,6 +139,16 @@ export class RanchActions {
     this.log = logFn;
     this.lastRunAt = 0;
     this.lastFriendRanchAt = 0;
+    this.lastBookCheckAt = 0;
+    this.doneDates = new Map();
+  }
+
+  isDoneToday(key) {
+    return this.doneDates.get(key) === todayKey();
+  }
+
+  markDoneToday(key) {
+    this.doneDates.set(key, todayKey());
   }
 
   isUnlocked() {
@@ -208,7 +256,25 @@ export class RanchActions {
       this.log('[牧场] 已触发动物生产');
     }
 
-    // 4. 读取牧场背包（供自动补养、补牧草、卖产物共用）
+    // 4. 自动激活待解锁窝/棚 + 完成已到期的建筑升级（不主动花钱发起新升级）
+    const facOps = await this.activateShedsAndCompleteUpgrades(facilities);
+    if (facOps > 0) {
+      ops += facOps;
+      const refreshed = await this.client.call(HOMESTEAD_SVC, 'AllCells', {}).catch(() => null);
+      if (refreshed?.facilities) {
+        facilities = refreshed.facilities;
+      }
+    }
+
+    // 5. 每日牧场免费福利 & 每日分享（各送 5 个 1 小时普通罐头，放进背包后再充入罐头桶）
+    if (!this.isDoneToday('ranch_benefit')) {
+      ops += await this.claimDailyBenefit();
+    }
+    if (!this.isDoneToday('ranch_share')) {
+      ops += await this.claimDailyShare();
+    }
+
+    // 6. 读取牧场背包（供动物培育所、自动补养、开罐头、补牧草、卖产物共用）
     const bag = await this.client
       .call(
         ITEM_SVC,
@@ -222,17 +288,38 @@ export class RanchActions {
       )
       .catch(() => null);
 
-    // 5. 动物培育所（26 级自动解锁 + 仅消耗免费松果和牧场金券培育闪耀幼崽，绝不花点券）
+    // 7. 动物培育所（26 级自动解锁 + 仅消耗免费松果和牧场金券培育闪耀幼崽，绝不花点券）
     if (CONFIG.farm.autoRanchLab && bag) {
       ops += await this.runAnimalLab(facilities, bag);
     }
 
-    // 6. 自动补养（优先放养背包幼崽/刚培育的闪耀幼崽，空位仍不足时从牧场商店 shop_id=5 自动购买并放养）
-    if (CONFIG.farm.autoRanchBreed && bag) {
-      ops += await this.breedEmptyPens(facilities, bag);
+    // 7.5 牧场集市：仅用粑粑 (7002) 兑换有机化肥（绝不消耗松果 1008）
+    if (bag) {
+      ops += await this.exchangePoopInMarket(bag);
     }
 
-    // 6. 自动往牧草机补充牧草 (item_id=7001) & 出售牧场产物
+    // 8. 牧场装扮（自动放上空缺的闪耀成体吃光环 + 领取待领闪耀礼包）
+    ops += await this.runDecor();
+
+    // 9. 自动补养（优先放养背包幼崽/刚培育的闪耀幼崽，空位仍不足时从牧场商店 shop_id=5 自动购买并放养）
+    if (CONFIG.farm.autoRanchBreed && bag) {
+      const breedOps = await this.breedEmptyPens(facilities, bag);
+      if (breedOps > 0) {
+        ops += breedOps;
+        // 放养后刷新一次设施，让后续喂罐头能立刻加速新放养的动物
+        const refreshed = await this.client.call(HOMESTEAD_SVC, 'AllCells', {}).catch(() => null);
+        if (refreshed?.facilities) {
+          facilities = refreshed.facilities;
+        }
+      }
+    }
+
+    // 10. 自动开罐头入桶 + 喂普通/有机罐头加速生长
+    if (bag) {
+      ops += await this.fillAndFeedCans(facilities, bag);
+    }
+
+    // 11. 自动往牧草机补充牧草 (item_id=7001) & 出售牧场产物
     if (bag) {
       const physicalItems = bag.physical_items || [];
       const grassItem = physicalItems.find((it) => Number(it.id) === 7001 && !it.is_locked);
@@ -313,6 +400,8 @@ export class RanchActions {
           .filter(
             (it) =>
               !it.is_locked &&
+              Number(it.id) !== PINE_CONE_ITEM_ID &&
+              Number(it.id) !== POOP_ITEM_ID &&
               Number(it.count || 0) > 0 &&
               it.item_detail?.ranch_product &&
               (it.show?.sells?.length || 0) > 0
@@ -343,7 +432,13 @@ export class RanchActions {
       }
     }
 
-    // 7. 领取牧场任务奖励
+    // 12. 牧场图鉴奖励（每 30 分钟检查一次：普通图鉴 101 / 闪耀图鉴 102 / 巨大重量分档位）
+    if (Date.now() - this.lastBookCheckAt >= BOOK_CHECK_INTERVAL_MS) {
+      this.lastBookCheckAt = Date.now();
+      ops += await this.claimIllustratedRewards();
+    }
+
+    // 13. 领取牧场任务奖励
     const taskReply = await this.client.call(TASK_SVC, 'TaskInfo', { global_scene_id: 2 }).catch(() => null);
     const ranchTasks = [
       ...(taskReply?.task_info?.tasks || []),
@@ -370,6 +465,434 @@ export class RanchActions {
     if (ops > 0) {
       this.log(`[牧场] 本轮牧场巡查完成，共执行 ${ops} 次操作`);
     }
+  }
+
+  async activateShedsAndCompleteUpgrades(facilities) {
+    let ops = 0;
+    const nowMs = Date.now();
+
+    for (const f of facilities) {
+      const instId = Number(f.instance_id || 0);
+      if (instId <= 0) continue;
+
+      // 待激活的新窝/新棚（module_type=10 为培育所，由 runAnimalLab 单独检查等级后解锁）
+      if (Number(f.state) === 3 && Number(f.module_type) !== 10) {
+        await this.guard.waitAction();
+        try {
+          await this.client.call(HOMESTEAD_SVC, 'ActivateFacility', { instance_id: instId });
+          ops += 1;
+          this.log(`[牧场] 已自动激活新设施 #${instId}`);
+        } catch (e) {
+          this.log(`[牧场] 激活设施 #${instId} 跳过: ${e.message}`, 'WARN');
+        }
+        continue;
+      }
+
+      // 已到期的建筑升级自动收尾
+      const upgState = Number(f.upgrade_state || 0);
+      const endMs = normalizeTimeMs(f.upgrade_end_time);
+      if (Number(f.state) === 1 && upgState > 0 && (upgState === 2 || (endMs > 0 && endMs <= nowMs))) {
+        await this.guard.waitAction();
+        try {
+          await this.client.call(HOMESTEAD_SVC, 'CompleteBuildingUpgrade', { inst_id: instId });
+          ops += 1;
+          this.log(`[牧场] 已完成设施 #${instId} 升级收尾`);
+        } catch (e) {
+          this.log(`[牧场] 完成升级 #${instId} 跳过: ${e.message}`, 'WARN');
+        }
+      }
+    }
+
+    return ops;
+  }
+
+  async claimDailyBenefit() {
+    try {
+      const reply = await this.client.call(MALL_SVC, 'GetMallListBySlotType', {
+        slot_type: 6,
+        is_manual_open: true,
+        global_scene_id: 2,
+      });
+      const good = (reply?.goods_list || []).find((g) => Number(g?.goods_id) === RANCH_BENEFIT_GOODS_ID);
+      if (!good) {
+        this.markDoneToday('ranch_benefit');
+        return 0;
+      }
+      const limit = good.purchase_limit;
+      const alreadyBought =
+        limit &&
+        Number(limit.limit_type) === 1 &&
+        Number(limit.limit_count) === 1 &&
+        Number(limit.bought_count || 0) >= 1;
+      if (alreadyBought) {
+        this.markDoneToday('ranch_benefit');
+        return 0;
+      }
+      const canClaim =
+        good.is_free === true &&
+        Number(good.price?.count || 0) === 0 &&
+        Number(limit?.limit_type) === 1 &&
+        Number(limit?.limit_count) === 1 &&
+        good.is_available === true &&
+        !good.is_owned &&
+        !good.ad_only &&
+        !good.share?.share_only &&
+        (good.reward_items?.length || 0) > 0;
+      if (!canClaim) return 0;
+
+      await this.guard.waitAction();
+      await this.client.call(MALL_SVC, 'Purchase', {
+        goods_id: RANCH_BENEFIT_GOODS_ID,
+        count: 1,
+      });
+      this.markDoneToday('ranch_benefit');
+      this.log('[牧场] 已领取牧场每日免费福利（罐头 x5）');
+      return 1;
+    } catch {
+      return 0;
+    }
+  }
+
+  async claimDailyShare() {
+    try {
+      await this.guard.waitAction();
+      await this.client.call(
+        SHARE_SVC,
+        'ReportShare',
+        { share_id: RANCH_SHARE_ID, doc_id: RANCH_SHARE_DOC_ID },
+        10000,
+        {
+          reqType: 'gamepb.ranchpb.ReportShareRequest',
+          respType: 'gamepb.ranchpb.ReportShareReply',
+        }
+      );
+      await this.guard.waitAction();
+      await this.client.call(
+        SHARE_SVC,
+        'ClaimShareReward',
+        { share_id: RANCH_SHARE_ID },
+        10000,
+        {
+          reqType: 'gamepb.ranchpb.ClaimShareRewardRequest',
+          respType: 'gamepb.ranchpb.ClaimShareRewardReply',
+        }
+      );
+      this.markDoneToday('ranch_share');
+      this.log('[牧场] 已领取牧场每日分享奖励（罐头 x5）');
+      return 1;
+    } catch {
+      // 今日已领取或入口不可用时静默标记今日完成
+      this.markDoneToday('ranch_share');
+      return 0;
+    }
+  }
+
+  async runDecor() {
+    let ops = 0;
+    try {
+      const reply = await this.client.call(RANCH_DECOR_SVC, 'GetRanchDecorPanel', { panel_type: 1 });
+      const panels = Array.isArray(reply?.panels) ? reply.panels : [];
+      const panel = panels.find((p) => Number(p?.panel_type) === 3) || panels[0];
+      if (!panel) return 0;
+
+      const entries = Array.isArray(panel.entries) ? panel.entries : [];
+      const placed = entries.filter((e) => Number(e?.slot_index || 0) > 0);
+      const available = entries
+        .filter((e) => Number(e?.slot_index || 0) <= 0 && Number(e?.item_uid || 0) > 0)
+        .map((e) => {
+          const color = e?.data?.items?.[0]?.detail?.animals?.[0]?.shine?.color || {};
+          return {
+            uid: Number(e.item_uid),
+            itemId: Number(e.item_id || 0),
+            tier: Number(color.tier || 0),
+            score: Number(color.score || 0),
+          };
+        })
+        .sort((a, b) => b.tier - a.tier || b.score - a.score || b.itemId - a.itemId);
+
+      // 1) 空余装扮位自动摆放最高品质闪耀成体
+      let remaining = Math.max(0, DECOR_LIMIT - placed.length);
+      for (const cand of available) {
+        if (remaining <= 0) break;
+        await this.guard.waitAction();
+        try {
+          await this.client.call(RANCH_DECOR_SVC, 'PlaceDecor', {
+            item_uid: cand.uid,
+            panel_type: 1,
+          });
+          remaining -= 1;
+          ops += 1;
+          this.log(`[牧场] 已自动摆放闪耀装扮（物品#${cand.itemId}）`);
+        } catch {
+          break;
+        }
+      }
+
+      // 2) 领取已摆放装扮掉落的闪耀礼包
+      for (const entry of placed) {
+        const pending = Number(entry?.drop?.pending_count || 0);
+        const slot = Number(entry?.slot_index || 0);
+        if (pending <= 0 || slot <= 0) continue;
+        await this.guard.waitAction();
+        try {
+          await this.client.call(RANCH_DECOR_SVC, 'ClaimDecorRewards', { slot_index: [slot] });
+          ops += 1;
+          this.log(`[牧场] 已领取装扮位 #${slot} 闪耀礼包 x${pending}`);
+        } catch {}
+      }
+    } catch {
+      // 尚未解锁装扮功能时静默跳过
+    }
+    return ops;
+  }
+
+  async fillAndFeedCans(facilities, bag) {
+    let ops = 0;
+    let normalBucketSecs = getBagItemCount(bag, 7003);
+    let organicBucketSecs = getBagItemCount(bag, 7004);
+
+    // 1) 把背包里未锁定的罐头道具自动充入对应罐头桶
+    for (const it of bag.physical_items || []) {
+      const id = Number(it?.id || 0);
+      const count = Number(it?.count || 0);
+      const uid = Number(it?.uid || 0);
+      if (id <= 0 || count <= 0 || uid <= 0 || it.is_locked) continue;
+      const isNormal = NORMAL_CAN_SECS.has(id);
+      const isOrganic = ORGANIC_CAN_SECS.has(id);
+      if (!isNormal && !isOrganic) continue;
+
+      await this.guard.waitAction();
+      try {
+        await this.client.call(
+          ITEM_SVC,
+          'Use',
+          { item: { id, uid, count } },
+          10000,
+          {
+            reqType: 'gamepb.ranchpb.UseRequest',
+            respType: 'gamepb.ranchpb.UseReply',
+          }
+        );
+        const addSecs = (isNormal ? NORMAL_CAN_SECS.get(id) : ORGANIC_CAN_SECS.get(id)) * count;
+        if (isNormal) normalBucketSecs += addSecs;
+        else organicBucketSecs += addSecs;
+        ops += 1;
+        this.log(`[牧场] 已将 ${isNormal ? '普通' : '有机'}罐头道具 x${count} 充入罐头桶`);
+      } catch {
+        // 罐头桶已满或不可用时跳过
+      }
+    }
+
+    // 2) 收集当前可喂养的动物
+    const feedable = [];
+    for (const f of facilities) {
+      if (Number(f.state) !== 1 || !f.ranch) continue;
+      const ranchInstId = Number(f.instance_id || 0);
+      for (const a of f.ranch.animals || []) {
+        if (!a?.can_feed) continue;
+        feedable.push({
+          ranch_inst_id: ranchInstId,
+          animal_inst_id: Number(a.animal_inst_id || 0),
+          limited_can_used: Boolean(a.limited_can_used),
+        });
+      }
+    }
+    if (feedable.length === 0) return ops;
+
+    // 3) 喂普通罐头 (bucket_type=2)，只喂本轮尚未用过普通罐头的动物
+    if (normalBucketSecs > 0) {
+      const targets = feedable
+        .filter((a) => !a.limited_can_used)
+        .map(({ ranch_inst_id, animal_inst_id }) => ({ ranch_inst_id, animal_inst_id }));
+      if (targets.length > 0) {
+        await this.guard.waitAction();
+        try {
+          await this.client.call(ANIMAL_SVC, 'FeedAnimal', { targets, bucket_type: 2 });
+          ops += 1;
+          this.log(`[牧场] 已喂普通罐头加速 ${targets.length} 只动物`);
+        } catch {}
+      }
+    }
+
+    // 4) 喂有机罐头 (bucket_type=1)
+    if (organicBucketSecs > 0) {
+      const targets = feedable.map(({ ranch_inst_id, animal_inst_id }) => ({
+        ranch_inst_id,
+        animal_inst_id,
+      }));
+      if (targets.length > 0) {
+        await this.guard.waitAction();
+        try {
+          await this.client.call(ANIMAL_SVC, 'FeedAnimal', { targets, bucket_type: 1 });
+          ops += 1;
+          this.log(`[牧场] 已喂有机罐头加速 ${targets.length} 只动物`);
+        } catch {}
+      }
+    }
+
+    return ops;
+  }
+
+  async claimIllustratedRewards() {
+    let ops = 0;
+    for (const [type, label] of [
+      [101, '牧场图鉴'],
+      [102, '闪耀图鉴'],
+    ]) {
+      try {
+        const rep = await this.client.call(
+          ILLUSTRATED_SVC,
+          'ClaimAllRewardsV2',
+          { type },
+          10000,
+          {
+            reqType: 'gamepb.ranchpb.ClaimAllRewardsV2Request',
+            respType: 'gamepb.ranchpb.ClaimAllRewardsV2Reply',
+          }
+        );
+        const claimed = (rep?.claimed_level_ids?.length || 0) + (rep?.total_rewards?.length || 0);
+        if (claimed > 0) {
+          ops += 1;
+          this.log(`[牧场] 已领取${label}等级奖励`);
+        }
+      } catch {
+        // 无可领奖励时静默
+      }
+    }
+
+    // 巨大重量分档位奖励
+    try {
+      const scoreRep = await this.client.call(
+        ILLUSTRATED_SVC,
+        'GetRanchWeightScoreV2',
+        {},
+        10000,
+        {
+          reqType: 'gamepb.ranchpb.GetRanchWeightScoreV2Request',
+          respType: 'gamepb.ranchpb.GetRanchWeightScoreV2Reply',
+        }
+      );
+      const claimable = (scoreRep?.levels || []).filter((lv) => lv && lv.can_claim && !lv.claimed);
+      for (const lv of claimable) {
+        await this.guard.waitAction();
+        try {
+          await this.client.call(
+            ILLUSTRATED_SVC,
+            'ClaimRanchWeightScoreRewardV2',
+            { id: Number(lv.id) },
+            10000,
+            {
+              reqType: 'gamepb.ranchpb.ClaimRanchWeightScoreRewardV2Request',
+              respType: 'gamepb.ranchpb.ClaimRanchWeightScoreRewardV2Reply',
+            }
+          );
+          ops += 1;
+          this.log(`[牧场] 已领取巨大重量分档位奖励 #${lv.id}`);
+        } catch {
+          break;
+        }
+      }
+    } catch {}
+
+    return ops;
+  }
+
+  async exchangePoopInMarket(bag) {
+    let poop = getBagItemCount(bag, POOP_ITEM_ID);
+    if (poop < 3) return 0;
+
+    let ops = 0;
+    try {
+      const market = await this.client.call(
+        SHOP_SVC,
+        'RotationShopInfo',
+        { shop_id: RANCH_MARKET_SHOP_ID },
+        10000,
+        {
+          reqType: 'gamepb.ranchpb.RotationShopInfoRequest',
+          respType: 'gamepb.ranchpb.RotationShopInfoReply',
+        }
+      );
+      if (!market?.opened || !market?.present) return 0;
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const ranchLevel = getRanchLevel(bag);
+      const periodDay = Number(market.period_day || 0);
+      const roundIndex = Number(market.round_index || 0);
+
+      const candidates = (market.goods || [])
+        .map((card) => {
+          const costItemId = Number(card.cost_item_id || 0);
+          const rewardItemId = Number(card.item_id || 0);
+          const inDiscount =
+            Number(card.discount_start_time || 0) > 0 &&
+            Number(card.discount_start_time) <= nowSec &&
+            nowSec < Number(card.discount_end_time || 0);
+          const unitPrice = Number(inDiscount ? card.discount_price : card.cost_count) || 0;
+          const limit = Number(card.limit_count || 0);
+          const used = Number(card.limit_used || 0);
+          const remaining = limit > 0 ? Math.max(0, limit - used) : Infinity;
+          const condsOk = (card.buy_conds || []).every(
+            (c) => c?.type !== '最低等级' || !/^\d+$/.test(String(c.params || '')) || ranchLevel >= Number(c.params)
+          );
+          return {
+            goodsId: Number(card.goods_id || 0),
+            costItemId,
+            rewardItemId,
+            rewardCount: Number(card.item_count || 1),
+            unitPrice,
+            remaining,
+            condsOk,
+          };
+        })
+        .filter(
+          (g) =>
+            g.goodsId > 0 &&
+            g.costItemId === POOP_ITEM_ID &&
+            g.unitPrice > 0 &&
+            g.remaining > 0 &&
+            g.condsOk &&
+            POOP_EXCHANGE_REWARDS.includes(g.rewardItemId)
+        )
+        .sort(
+          (a, b) =>
+            POOP_EXCHANGE_REWARDS.indexOf(a.rewardItemId) - POOP_EXCHANGE_REWARDS.indexOf(b.rewardItemId)
+        );
+
+      for (const good of candidates) {
+        if (poop < good.unitPrice) continue;
+        const count = Math.min(Math.floor(poop / good.unitPrice), good.remaining);
+        if (count < 1) continue;
+        await this.guard.waitAction();
+        try {
+          await this.client.call(
+            SHOP_SVC,
+            'RotationBuyGoods',
+            {
+              goods_id: good.goodsId,
+              count,
+              period_day: periodDay,
+              round_index: roundIndex,
+            },
+            10000,
+            {
+              reqType: 'gamepb.ranchpb.RotationBuyGoodsRequest',
+              respType: 'gamepb.ranchpb.RotationBuyGoodsReply',
+            }
+          );
+          poop = Math.max(0, poop - good.unitPrice * count);
+          ops += 1;
+          const label = good.rewardItemId === 80012 ? '4小时有机化肥' : '1小时有机化肥';
+          this.log(`[牧场] 集市已用粑粑兑换 ${label} x${count * good.rewardCount}`);
+        } catch (e) {
+          this.log(`[牧场] 集市粑粑兑换跳过: ${e.message}`, 'WARN');
+          break;
+        }
+      }
+    } catch {
+      // 集市未开放或未到访时静默跳过
+    }
+    return ops;
   }
 
   async runAnimalLab(facilities, bag) {
@@ -477,7 +1000,7 @@ export class RanchActions {
 
     let ops = 0;
 
-    // 1) 优先把背包里已有的幼崽放进对应窝/棚
+    // 1) 优先把背包里已有的幼崽放进对应窝/棚（闪耀/巨大幼崽优先放养）
     const bagStock = new Map();
     for (const it of bag.physical_items || []) {
       const id = Number(it.id || 0);
@@ -492,7 +1015,13 @@ export class RanchActions {
         .filter(([, cnt]) => cnt > 0)
         .map(([itemId, cnt]) => ({ itemId, cnt, cub: cubMap.get(itemId) }))
         .filter((x) => x.cub && x.cub.husbandryType === pen.husbandryType)
-        .sort((a, b) => b.cub.id - a.cub.id || a.itemId - b.itemId);
+        .sort(
+          (a, b) =>
+            (b.cub.shineCubItemId > 0 ? 1 : 0) - (a.cub.shineCubItemId > 0 ? 1 : 0) ||
+            (b.cub.giantCubItemId > 0 ? 1 : 0) - (a.cub.giantCubItemId > 0 ? 1 : 0) ||
+            b.cub.id - a.cub.id ||
+            a.itemId - b.itemId
+        );
 
       for (const cand of candidates) {
         if (pen.room <= 0) break;
@@ -511,7 +1040,8 @@ export class RanchActions {
           pen.room -= take;
           bagStock.set(cand.itemId, cand.cnt - take);
           ops += take;
-          this.log(`[牧场] 已放养背包幼崽: ${cand.cub.name} x${take}`);
+          const tag = cand.cub.shineCubItemId ? '闪耀' : cand.cub.giantCubItemId ? '巨大' : '';
+          this.log(`[牧场] 已放养背包幼崽: ${tag}${cand.cub.name} x${take}`);
         } catch (e) {
           this.log(`[牧场] 放养背包幼崽失败(${cand.cub.name}): ${e.message}`, 'WARN');
         }
@@ -604,28 +1134,40 @@ export class RanchActions {
     const hasStatusSummary = allFriends.some((f) => Boolean(f.big_farm_status));
     const targets = hasStatusSummary
       ? allFriends.filter(
-          (f) => f.big_farm_status?.can_steal || Number(f.big_farm_status?.steal_lot_count || 0) > 0
+          (f) =>
+            f.big_farm_status?.can_steal ||
+            Number(f.big_farm_status?.steal_lot_count || 0) > 0 ||
+            f.big_farm_status?.can_help ||
+            f.big_farm_status?.has_hazard
         )
       : allFriends;
     if (!targets.length) return;
 
-    let visited = 0;
-    let stolen = 0;
+    const summary = { visited: 0, stolen: 0, cleaned: 0, produced: 0, stroked: 0 };
     for (const f of shuffle(targets)) {
       const gid = Number(f.gid);
-      visited++;
-      if (await this.stealOneFriendRanch(gid)) stolen++;
+      summary.visited++;
+      const res = await this.visitOneFriendRanch(gid);
+      if (res.stolen) summary.stolen++;
+      if (res.cleaned) summary.cleaned++;
+      if (res.produced) summary.produced++;
+      summary.stroked += res.stroked;
     }
 
-    if (stolen > 0) {
-      this.log(`[好友牧场] 巡查 ${visited} 家牧场完成，成功偷取 ${stolen} 家产物`);
+    const parts = [];
+    if (summary.stolen) parts.push(`偷取 ${summary.stolen} 家`);
+    if (summary.cleaned) parts.push(`帮清理 ${summary.cleaned} 家`);
+    if (summary.produced) parts.push(`帮生产 ${summary.produced} 家`);
+    if (summary.stroked) parts.push(`抚摸巨大动物 ${summary.stroked} 次`);
+    if (parts.length > 0) {
+      this.log(`[好友牧场] 巡查 ${summary.visited} 家完成: ${parts.join('，')}`);
     }
   }
 
-  async stealOneFriendRanch(gid) {
+  async visitOneFriendRanch(gid) {
     const myGid = Number(this.client.gid || 0);
     let enteredHost = false;
-    let stolen = false;
+    const res = { stolen: false, cleaned: false, produced: false, stroked: 0 };
 
     try {
       await this.guard.waitAction();
@@ -646,6 +1188,8 @@ export class RanchActions {
         .catch(() => null);
 
       const ranches = detail?.ranches || [];
+
+      // 1. 偷好友货架产物
       const hasStealable = ranches.some((ranch) =>
         (ranch?.shelves || []).some(
           (shelf) =>
@@ -658,20 +1202,84 @@ export class RanchActions {
             )
         )
       );
-
       if (hasStealable) {
         await this.guard.waitAction();
-        await this.client.call(
-          ANIMAL_SVC,
-          'StealProduce',
-          { host_gid: gid, targets: [] },
-          10000,
-          {
-            reqType: 'gamepb.animalpb.StealProduceRequest',
-            respType: 'gamepb.ranchpb.StealProduceReply',
+        await this.client
+          .call(
+            ANIMAL_SVC,
+            'StealProduce',
+            { host_gid: gid, targets: [] },
+            10000,
+            {
+              reqType: 'gamepb.animalpb.StealProduceRequest',
+              respType: 'gamepb.ranchpb.StealProduceReply',
+            }
+          )
+          .then(() => {
+            res.stolen = true;
+          })
+          .catch(() => {});
+      }
+
+      // 2. 顺带帮好友清理牧场污物
+      const dirtyIds = ranches
+        .filter((r) => (r?.hazards?.length || 0) > 0)
+        .map((r) => Number(r.ranch_inst_id || 0))
+        .filter((id) => id > 0);
+      if (dirtyIds.length > 0) {
+        await this.guard.waitAction();
+        await this.client
+          .call(RANCH_SVC, 'CleanAllRanch', { host_gid: gid, ranch_inst_ids: dirtyIds })
+          .then(() => {
+            res.cleaned = true;
+          })
+          .catch(() => {});
+      }
+
+      // 3. 顺带帮好友触发动物生产
+      const hasProducible = ranches.some((r) => (r?.animals || []).some((a) => a?.can_deliver));
+      if (hasProducible) {
+        await this.guard.waitAction();
+        await this.client
+          .call(ANIMAL_SVC, 'TriggerProduce', { host_gid: gid, targets: [] })
+          .then(() => {
+            res.produced = true;
+          })
+          .catch(() => {});
+      }
+
+      // 4. 顺带抚摸好友巨大动物（今日次数用尽后自动停止）
+      if (!this.isDoneToday('ranch_stroke_exhausted')) {
+        for (const r of ranches) {
+          const ranchInstId = Number(r?.ranch_inst_id || 0);
+          if (ranchInstId <= 0) continue;
+          for (const a of r.animals || []) {
+            const mut = a?.mutation;
+            const alreadyStroked = (mut?.stroked_gids || []).some((id) => Number(id) === myGid);
+            if (!mut?.strokable || alreadyStroked) continue;
+            await this.guard.waitAction();
+            try {
+              const strokeRep = await this.client.call(RANCH_SVC, 'StrokeAnimal', {
+                host_gid: gid,
+                target: {
+                  ranch_inst_id: ranchInstId,
+                  animal_inst_id: Number(a.animal_inst_id || 0),
+                },
+              });
+              res.stroked += 1;
+              if (Number(strokeRep?.remaining_times ?? 1) <= 0) {
+                this.markDoneToday('ranch_stroke_exhausted');
+                break;
+              }
+            } catch (e) {
+              if (/次数|上限|limit/i.test(e.message)) {
+                this.markDoneToday('ranch_stroke_exhausted');
+              }
+              break;
+            }
           }
-        );
-        stolen = true;
+          if (this.isDoneToday('ranch_stroke_exhausted')) break;
+        }
       }
     } catch {
       // 好友可能未开通牧场或已设置限制，静默跳过
@@ -691,6 +1299,6 @@ export class RanchActions {
           .catch(() => {});
       }
     }
-    return stolen;
+    return res;
   }
 }

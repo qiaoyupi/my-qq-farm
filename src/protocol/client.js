@@ -330,6 +330,41 @@ export class FarmClient {
     });
   }
 
+  async sendNoReply(serviceName, methodName, payloadObj = {}, typeOpts = {}) {
+    if (!this.isConnected()) throw new Error('ws not connected');
+
+    const currentSeq = this.seq++;
+    const GateMessage = this.root.lookupType('gatepb.Message');
+    let bodyBytes;
+    if (typeOpts.rawBody) {
+      bodyBytes = Buffer.from(typeOpts.rawBody);
+    } else {
+      const ReqType = this.lookupMessageType(serviceName, methodName, 'Request', typeOpts.reqType || '');
+      bodyBytes = Buffer.from(ReqType.encode(ReqType.create(payloadObj)).finish());
+    }
+
+    if (bodyBytes.length > 0) {
+      await this.ensureTsdk();
+      bodyBytes = this.tsdk.encryptBuffer(bodyBytes);
+    }
+
+    const packet = GateMessage.encode(
+      GateMessage.create({
+        meta: {
+          service_name: serviceName,
+          method_name: methodName,
+          client_seq: currentSeq,
+          server_seq: this.serverSeq,
+          message_type: 1,
+        },
+        body: bodyBytes,
+        token: this.tokens.next(),
+      })
+    ).finish();
+
+    this.ws.send(packet);
+  }
+
   handleMessage(rawData) {
     try {
       const GateMessage = this.root.lookupType('gatepb.Message');

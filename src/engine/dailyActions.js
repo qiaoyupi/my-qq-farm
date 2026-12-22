@@ -1,6 +1,8 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { CONFIG } from '../../config.js';
 import { getBagItems } from './farmActions.js';
-import { getFruitName, isFruitItemId } from './plantData.js';
+import { getFruitName, isFruitItemId, getSeedName } from './plantData.js';
 
 const ITEM_SVC = 'gamepb.itempb.ItemService';
 const TASK_SVC = 'gamepb.taskpb.TaskService';
@@ -9,6 +11,24 @@ const MALL_SVC = 'gamepb.mallpb.MallService';
 const QQVIP_SVC = 'gamepb.qqvippb.QQVipService';
 const SHARE_SVC = 'gamepb.sharepb.ShareService';
 const ILLUSTRATED_SVC = 'gamepb.illustratedpb.IllustratedService';
+const SOLAR_SVC = 'gamepb.solartermspb.SolarTermsV2Service';
+const MYSTERY_SVC = 'gamepb.mysteryshoppb.MysteryShopService';
+const SHOP_SVC = 'gamepb.shoppb.ShopService';
+const GOLD_ITEM_ID = 1001;
+const RARE_SHOP_ID = 8;
+const PERIODIC_CHECK_MS = 30 * 60 * 1000;
+
+let cachedSolarConfig = null;
+function loadSolarConfig() {
+  if (cachedSolarConfig) return cachedSolarConfig;
+  try {
+    const p = path.resolve(process.cwd(), 'data', 'solar-calendar.json');
+    cachedSolarConfig = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf-8')) : { events: [], seasons: [] };
+  } catch {
+    cachedSolarConfig = { events: [], seasons: [] };
+  }
+  return cachedSolarConfig;
+}
 
 const FERTILIZER_PACK_IDS = new Set([
   100003, 100004,
@@ -34,6 +54,10 @@ export class DailyActions {
     this.guard = guard;
     this.log = logFn;
     this.doneDates = new Map();
+    this.lastSolarCheckAt = 0;
+    this.lastMysteryCheckAt = 0;
+    this.lastRareShopCheckAt = 0;
+    this.lastMysteryBoughtKey = '';
   }
 
   isDoneToday(key) {
@@ -70,6 +94,11 @@ export class DailyActions {
       if (!this.isDoneToday('share')) {
         await this.claimDailyShare().catch((e) => this.log(`每日分享礼包失败: ${e.message}`, 'WARN'));
       }
+      await this.runSolarCalendar().catch((e) => this.log(`节气日历检查失败: ${e.message}`, 'WARN'));
+    }
+    if (CONFIG.farm.autoBuySeed) {
+      await this.runMysteryShop().catch((e) => this.log(`神秘商人检查失败: ${e.message}`, 'WARN'));
+      await this.runRareShop().catch((e) => this.log(`稀有商店检查失败: ${e.message}`, 'WARN'));
     }
   }
 
@@ -221,12 +250,14 @@ export class DailyActions {
     }
 
     if (!this.isDoneToday('illustrated')) {
-      try {
-        await this.client.call(ILLUSTRATED_SVC, 'ClaimAllRewardsV2', { type: 1 });
-        this.markDoneToday('illustrated');
-      } catch {
-        // 无可领图鉴奖励时静默
+      for (const type of [1, 2]) {
+        try {
+          await this.client.call(ILLUSTRATED_SVC, 'ClaimAllRewardsV2', { type });
+        } catch {
+          // 无可领图鉴奖励时静默
+        }
       }
+      this.markDoneToday('illustrated');
     }
 
     return claimed;
@@ -349,5 +380,142 @@ export class DailyActions {
       // 已领取或不可分享静默跳过
     }
     this.markDoneToday('share');
+  }
+
+  async runSolarCalendar() {
+    const now = Date.now();
+    if (now - this.lastSolarCheckAt < PERIODIC_CHECK_MS) return 0;
+    this.lastSolarCheckAt = now;
+
+    const cfg = loadSolarConfig();
+    const reply = await this.client.call(SOLAR_SVC, 'GetSolarTermsV2', {});
+    const serverTime = Number(reply?.server_time || 0);
+    if (serverTime <= 0) return 0;
+
+    let ops = 0;
+    for (const ev of reply.events || []) {
+      const id = Number(ev?.id || 0);
+      const start = Number(ev?.open_start_time || 0);
+      const end = Number(ev?.open_end_time || 0);
+      const isOpen = Number(ev?.window_status) === 2 && serverTime >= start && serverTime <= end;
+      if (!isOpen || id <= 0) continue;
+
+      const meta = (cfg.events || []).find((x) => Number(x.id) === id);
+      const name = meta?.name || `节令#${id}`;
+
+      // 1) 节令直达奖励
+      if (!ev.direct_claimed) {
+        await this.guard.waitAction();
+        try {
+          await this.client.call(SOLAR_SVC, 'ClaimSolarTermsV2', { id });
+          ops += 1;
+          this.log(`[节气日历] 已领取「${name}」节令奖励`);
+        } catch {}
+      }
+
+      // 2) 仅对官方已标注固定答案的节令自动答题，避免答错锁天
+      const options = meta?.answer ? String(meta.answer).split(';') : [];
+      const ansIdx = meta?.answer_index;
+      const wrongOpts = (ev.wrong_options || []).map(Number);
+      if (
+        !ev.quiz_claimed &&
+        !ev.quiz_wrong_today &&
+        meta?.question &&
+        Number.isInteger(ansIdx) &&
+        ansIdx >= 0 &&
+        ansIdx < options.length &&
+        !wrongOpts.includes(ansIdx)
+      ) {
+        await this.guard.waitAction();
+        try {
+          await this.client.call(SOLAR_SVC, 'AnswerSolarTerms', { id, option_index: ansIdx });
+          ops += 1;
+          this.log(`[节气日历] 已完成「${name}」节令答题`);
+        } catch {}
+      }
+    }
+
+    // 3) 季度奖励
+    for (const s of reply.seasons || []) {
+      const id = Number(s?.id || 0);
+      if (id <= 0 || !s.reward_claimable || s.reward_claimed || !(s.rewards?.length > 0)) continue;
+      await this.guard.waitAction();
+      try {
+        await this.client.call(SOLAR_SVC, 'ClaimSolarSeason', { id });
+        ops += 1;
+        this.log(`[节气日历] 已领取季度奖励 #${id}`);
+      } catch {}
+    }
+
+    return ops;
+  }
+
+  async runMysteryShop() {
+    const now = Date.now();
+    if (now - this.lastMysteryCheckAt < PERIODIC_CHECK_MS) return 0;
+    this.lastMysteryCheckAt = now;
+
+    const reply = await this.client.call(MYSTERY_SVC, 'GetActiveNPC', {});
+    const npc = reply?.npc;
+    if (!reply?.is_active || !npc || Number(npc.npc_id || 0) <= 0) return 0;
+
+    // 严格只花金币 (1001)，绝不花点券/钻石/金豆豆
+    if (Number(npc.currency_item_id || 0) !== GOLD_ITEM_ID) return 0;
+
+    const rewardCount = Number(npc.reward_count || 0);
+    const unitPrice = Number(npc.price || 0);
+    const totalCost = unitPrice * rewardCount;
+    if (rewardCount <= 0 || totalCost <= 0) return 0;
+
+    const visitKey = `${Number(npc.npc_id)}:${Number(reply.active_time || 0)}`;
+    if (this.lastMysteryBoughtKey === visitKey) return 0;
+
+    const gold = Number(this.client.userInfo?.gold || 0);
+    if (gold < totalCost) return 0;
+
+    await this.guard.waitAction();
+    await this.client.sendNoReply(MYSTERY_SVC, 'Buy', { npc_id: Number(npc.npc_id) });
+    this.lastMysteryBoughtKey = visitKey;
+    this.log(`[神秘商人] 已用金币(${totalCost})购买物品#${npc.reward_item_id} x${rewardCount}`);
+    return 1;
+  }
+
+  async runRareShop() {
+    const now = Date.now();
+    if (now - this.lastRareShopCheckAt < PERIODIC_CHECK_MS) return 0;
+    this.lastRareShopCheckAt = now;
+
+    const reply = await this.client.call(SHOP_SVC, 'RefreshShopInfo', { shop_id: RARE_SHOP_ID });
+    const source = Number(reply?.status || 0) || 1;
+    let gold = Number(this.client.userInfo?.gold || 0);
+    let bought = 0;
+
+    for (const g of reply?.goods_list || []) {
+      // 严格只买金币 (1001) 货架，绝不花钻石 (1004)
+      if (Number(g?.price_id || 0) !== GOLD_ITEM_ID) continue;
+      const remaining = Number(g?.item_count || 0);
+      const unitPrice = Number(g?.price || 0);
+      if (remaining <= 0 || unitPrice <= 0 || gold < unitPrice) continue;
+
+      const count = Math.min(remaining, Math.floor(gold / unitPrice));
+      if (count <= 0) continue;
+
+      await this.guard.waitAction();
+      try {
+        await this.client.call(SHOP_SVC, 'RefreshShopBuy', {
+          shop_id: RARE_SHOP_ID,
+          source,
+          index: Number(g.index || 0),
+          count,
+        });
+        gold = Math.max(0, gold - unitPrice * count);
+        bought += count;
+        this.log(`[稀有商店] 已用金币购买 ${getSeedName(Number(g.item_id))} x${count}`);
+      } catch (e) {
+        this.log(`[稀有商店] 购买跳过(物品#${g.item_id}): ${e.message}`, 'WARN');
+      }
+    }
+
+    return bought;
   }
 }

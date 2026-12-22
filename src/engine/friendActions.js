@@ -1,5 +1,5 @@
 import { CONFIG } from '../../config.js';
-import { fetchFriends } from './friendList.js';
+import { fetchFriends, recordKnownFriendGids } from './friendList.js';
 
 const FRIEND_SVC = 'gamepb.friendpb.FriendService';
 const VISIT_SVC = 'gamepb.visitpb.VisitService';
@@ -166,6 +166,7 @@ export class FriendActions {
     if (gids.length === 0) return;
     await this.guard.waitAction();
     await this.client.call(FRIEND_SVC, 'AcceptFriends', { friend_gids: gids });
+    recordKnownFriendGids(gids, Number(this.client.gid || 0), this.log, '好友申请');
     this.log(`[好友] 已自动同意 ${gids.length} 条好友申请`);
   }
 }
