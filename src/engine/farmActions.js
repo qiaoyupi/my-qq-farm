@@ -1,10 +1,12 @@
 import { CONFIG } from '../../config.js';
 import {
+  buildPlantingLayouts,
   getPlantById,
   getPlantBySeedId,
   getPlantExpPerHour,
   getSeedName,
   isInvalidSeedId,
+  selectNonOverlappingLayouts,
 } from './plantData.js';
 
 const PLANT_SVC = 'gamepb.plantpb.PlantService';
@@ -270,58 +272,136 @@ export class FarmActions {
     });
   }
 
-  async resolveSeedToPlant(needCount = 1, excludeSeedIds = new Set()) {
+  async getBagSeedsList(excludeSeedIds = new Set()) {
     const preferredSeedId = Number(CONFIG.farm.defaultSeedId || 0);
-
-    // 1. 先查背包里有没有可用种子（过滤无效作物；启用琼酿换万金时优先黑布林，其余按每小时经验效率优先）
-    try {
-      const bag = await this.client.call(ITEM_SVC, 'Bag', {});
-      const items = getBagItems(bag);
-      if (preferredSeedId > 0 && !excludeSeedIds.has(preferredSeedId) && !isInvalidSeedId(preferredSeedId)) {
-        const hit = items.find(
-          (it) => Number(it.id) === preferredSeedId && Number(it.count || 0) > 0 && !it.locked
-        );
-        if (hit) return preferredSeedId;
-      }
-      const bagSeeds = items
-        .filter((it) => {
-          const sid = Number(it.id || 0);
-          return (
-            Number(it.count || 0) > 0 &&
-            !it.locked &&
-            !excludeSeedIds.has(sid) &&
-            !isInvalidSeedId(sid) &&
-            getPlantBySeedId(sid)
-          );
-        })
-        .sort((a, b) => {
-          const aid = Number(a.id);
-          const bid = Number(b.id);
-          if (CONFIG.farm.autoQingMei) {
-            if (aid === HEIBULIN_SEED_ID && bid !== HEIBULIN_SEED_ID) return -1;
-            if (bid === HEIBULIN_SEED_ID && aid !== HEIBULIN_SEED_ID) return 1;
-          }
-          const aExpH = getPlantExpPerHour(aid);
-          const bExpH = getPlantExpPerHour(bid);
-          if (bExpH !== aExpH) return bExpH - aExpH;
-          return bid - aid;
+    const bag = await this.client.call(ITEM_SVC, 'Bag', {});
+    const items = getBagItems(bag);
+    const merged = new Map();
+    for (const it of items) {
+      const sid = Number(it?.id || 0);
+      const count = Number(it?.count || 0);
+      if (sid <= 0 || count <= 0 || it?.locked) continue;
+      if (excludeSeedIds.has(sid) || isInvalidSeedId(sid)) continue;
+      const plantCfg = getPlantBySeedId(sid);
+      if (!plantCfg) continue;
+      const prev = merged.get(sid);
+      if (prev) {
+        prev.count += count;
+      } else {
+        merged.set(sid, {
+          seedId: sid,
+          name: getSeedName(sid),
+          count,
+          plantSize: Math.max(1, Number(plantCfg.size || 1)),
+          expPerHour: getPlantExpPerHour(sid),
         });
-      if (bagSeeds.length > 0 && (preferredSeedId <= 0 || excludeSeedIds.has(preferredSeedId))) {
-        return Number(bagSeeds[0].id);
       }
-    } catch {
-      // 查背包失败则直接走商店或默认种子
+    }
+    return [...merged.values()].sort((a, b) => {
+      if (preferredSeedId > 0) {
+        if (a.seedId === preferredSeedId && b.seedId !== preferredSeedId) return -1;
+        if (b.seedId === preferredSeedId && a.seedId !== preferredSeedId) return 1;
+      }
+      if (CONFIG.farm.autoQingMei) {
+        if (a.seedId === HEIBULIN_SEED_ID && b.seedId !== HEIBULIN_SEED_ID) return -1;
+        if (b.seedId === HEIBULIN_SEED_ID && a.seedId !== HEIBULIN_SEED_ID) return 1;
+      }
+      if (b.expPerHour !== a.expPerHour) return b.expPerHour - a.expPerHour;
+      return b.seedId - a.seedId;
+    });
+  }
+
+  /**
+   * 对齐源站 planting.ts：
+   * 1. 优先消耗背包可用种子，支持 2x2 等多格作物完整坐标布局（不传 auto_slave）；
+   * 2. 任一种子因任意原因种植失败或无合法布局时，立刻跳过并顺延尝试下一种，绝不死磕卡死整轮；
+   * 3. 背包种子用完或均无法放置后，再按商店策略买种补齐剩余空地。
+   */
+  async plantEmptyLands(emptyLandIds, waitAction = null, logFn = null) {
+    const emit = (msg, lvl = 'INFO') => {
+      if (typeof logFn === 'function') logFn(msg, lvl);
+      else if (lvl === 'WARN') console.warn(msg);
+      else console.log(msg);
+    };
+    const pause = async () => {
+      if (typeof waitAction === 'function') await waitAction();
+    };
+
+    let remaining = [...new Set((emptyLandIds || []).map(Number).filter((n) => n > 0))];
+    if (remaining.length === 0) return { plantedIds: [], remainingLandIds: [], opCount: 0 };
+
+    const plantedIds = [];
+    const failedSeedIds = new Set();
+    let opCount = 0;
+
+    // 1. 优先种背包里的可用种子
+    let bagSeeds = [];
+    try {
+      bagSeeds = await this.getBagSeedsList(failedSeedIds);
+    } catch (e) {
+      emit(`[农田] 读取背包种子失败，改走商店补种: ${e.message}`, 'WARN');
     }
 
-    // 2. 背包没有其他可用种子且允许自动买种时，去种子商店 (shop_id=2) 买
-    if (CONFIG.farm.autoBuySeed) {
+    if (bagSeeds.length > 0) {
+      const summary = bagSeeds
+        .slice(0, 8)
+        .map((s) => `${s.name}(${s.plantSize > 1 ? `${s.plantSize}x${s.plantSize},` : ''}x${s.count})`)
+        .join('、');
+      emit(`[农田] 背包可用种子 (${bagSeeds.length} 种): ${summary}${bagSeeds.length > 8 ? ' ...' : ''}`);
+    }
+
+    for (const seed of bagSeeds) {
+      if (remaining.length === 0) break;
+      if (failedSeedIds.has(seed.seedId)) continue;
+
+      const allLayouts = buildPlantingLayouts(remaining, seed.plantSize);
+      const layouts = selectNonOverlappingLayouts(allLayouts, seed.count);
+      if (layouts.length === 0) {
+        emit(
+          `[农田] 背包种子 ${seed.name}(ID=${seed.seedId}) 无合法 ${seed.plantSize}x${seed.plantSize} 布局（剩余空地 ${remaining.length} 块），跳过`
+        );
+        continue;
+      }
+
+      for (const layout of layouts) {
+        await pause();
+        console.log(
+          `[Action] 种植${seed.plantSize > 1 ? ` ${seed.plantSize}x${seed.plantSize}` : ''}地块 #${layout.landIds.join(',')} (${seed.name} / ID=${seed.seedId})`
+        );
+        try {
+          await this.client.call(PLANT_SVC, 'Plant', {
+            items: [
+              {
+                seed_id: seed.seedId,
+                land_ids: layout.landIds,
+              },
+            ],
+          });
+          plantedIds.push(layout.anchorLandId);
+          const usedSet = new Set(layout.landIds);
+          remaining = remaining.filter((id) => !usedSet.has(id));
+          opCount += 1;
+        } catch (e) {
+          failedSeedIds.add(seed.seedId);
+          emit(
+            `[农田] 背包种子 ${seed.name}(ID=${seed.seedId}) 种植失败，本轮跳过并尝试下一种: ${e.message}`,
+            'WARN'
+          );
+          break;
+        }
+      }
+    }
+
+    // 2. 仍有空地且开启自动买种时，去种子商店补买种植
+    if (remaining.length > 0 && CONFIG.farm.autoBuySeed) {
+      const preferredSeedId = Number(CONFIG.farm.defaultSeedId || 0);
       try {
         const shop = await this.client.call(SHOP_SVC, 'ShopInfo', { shop_id: 2 });
         const nowSec = this.getServerNowSec();
         const goodsList = (shop.goods_list || [])
           .filter((g) => {
             const sid = Number(g.item_id || 0);
-            if (sid <= 0 || excludeSeedIds.has(sid) || isInvalidSeedId(sid)) return false;
+            if (sid <= 0 || failedSeedIds.has(sid) || isInvalidSeedId(sid)) return false;
             return (
               g.unlocked &&
               !g.owned &&
@@ -340,7 +420,6 @@ export class FarmActions {
             const limit = Number(g.limit_count || 0);
             const limitLeft = limit > 0 ? Math.max(0, limit - Number(g.bought_num || 0)) : Infinity;
             return {
-              raw: g,
               id: Number(g.id),
               seedId,
               size: Math.max(1, Number(plantCfg?.size || 1)),
@@ -351,27 +430,31 @@ export class FarmActions {
           })
           .filter((g) => g.unitPrice > 0 && g.limitLeft > 0);
 
-        let target = null;
-        if (preferredSeedId > 0 && !excludeSeedIds.has(preferredSeedId)) {
-          target = goodsList.find((g) => g.seedId === preferredSeedId) || null;
-        }
-        if (!target && goodsList.length > 0) {
-          // 优先买单格作物中买得起且每小时经验效率最高的种子，无配置时按单价降序兜底
-          const singleGrid = goodsList.filter((g) => g.size === 1);
-          const pool = singleGrid.length > 0 ? singleGrid : goodsList;
-          const gold = Number(this.client.userInfo?.gold || 0);
-          const sorted = [...pool].sort(
-            (a, b) => b.expPerHour - a.expPerHour || b.unitPrice - a.unitPrice
-          );
-          target =
-            sorted.find((g) => gold <= 0 || g.unitPrice <= gold) ||
-            sorted[sorted.length - 1];
+        const singleGrid = goodsList.filter((g) => g.size === 1);
+        const pool = singleGrid.length > 0 ? singleGrid : goodsList;
+        const candidates = [...pool].sort(
+          (a, b) => b.expPerHour - a.expPerHour || b.unitPrice - a.unitPrice
+        );
+        if (preferredSeedId > 0) {
+          const idx = candidates.findIndex((g) => g.seedId === preferredSeedId);
+          if (idx > 0) candidates.unshift(...candidates.splice(idx, 1));
         }
 
-        if (target) {
+        for (const target of candidates) {
+          if (remaining.length === 0) break;
+          if (failedSeedIds.has(target.seedId)) continue;
+          const allLayouts = buildPlantingLayouts(remaining, target.size);
           const gold = Number(this.client.userInfo?.gold || 0);
-          const maxByGold = gold > 0 ? Math.max(1, Math.floor(gold / target.unitPrice)) : needCount;
-          const buyNum = Math.max(1, Math.min(needCount, target.limitLeft, maxByGold));
+          const maxByGold = gold > 0 ? Math.floor(gold / target.unitPrice) : allLayouts.length;
+          if (gold > 0 && maxByGold <= 0) continue;
+          const layouts = selectNonOverlappingLayouts(
+            allLayouts,
+            Math.min(allLayouts.length, target.limitLeft, maxByGold)
+          );
+          if (layouts.length === 0) continue;
+
+          const buyNum = layouts.length;
+          await pause();
           await this.client.call(SHOP_SVC, 'BuyGoods', {
             goods_id: target.id,
             num: buyNum,
@@ -381,46 +464,51 @@ export class FarmActions {
             this.client.userInfo.gold = Math.max(0, gold - target.unitPrice * buyNum);
           }
           console.log(`[Action] 商店购买种子: ${getSeedName(target.seedId)} (ID=${target.seedId}) x${buyNum}`);
-          return target.seedId;
+
+          for (const layout of layouts) {
+            await pause();
+            console.log(`[Action] 种植地块 #${layout.landIds.join(',')} (${getSeedName(target.seedId)} / ID=${target.seedId})`);
+            try {
+              await this.client.call(PLANT_SVC, 'Plant', {
+                items: [
+                  {
+                    seed_id: target.seedId,
+                    land_ids: layout.landIds,
+                  },
+                ],
+              });
+              plantedIds.push(layout.anchorLandId);
+              const usedSet = new Set(layout.landIds);
+              remaining = remaining.filter((id) => !usedSet.has(id));
+              opCount += 1;
+            } catch (e) {
+              failedSeedIds.add(target.seedId);
+              emit(`[农田] 商店种子 ${getSeedName(target.seedId)} 种植跳过: ${e.message}`, 'WARN');
+              break;
+            }
+          }
         }
       } catch (e) {
-        console.warn('[Action] 自动购买种子失败:', e.message);
+        emit(`[农田] 自动购买补种失败: ${e.message}`, 'WARN');
       }
     }
 
+    return { plantedIds: [...new Set(plantedIds)], remainingLandIds: remaining, opCount };
+  }
+
+  async resolveSeedToPlant(needCount = 1, excludeSeedIds = new Set()) {
+    try {
+      const bagSeeds = await this.getBagSeedsList(excludeSeedIds);
+      if (bagSeeds.length > 0) return bagSeeds[0].seedId;
+    } catch {}
+    const preferredSeedId = Number(CONFIG.farm.defaultSeedId || 0);
     return preferredSeedId > 0 && !excludeSeedIds.has(preferredSeedId) ? preferredSeedId : 20001;
   }
 
   async plantBestSeed(landId, preselectedSeedId = 0, remainingEmpty = 1, exhaustedSeedIds = new Set()) {
-    let seedId = preselectedSeedId || (await this.resolveSeedToPlant(remainingEmpty, exhaustedSeedIds));
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const plantCfg = getPlantBySeedId(seedId);
-      const autoSlave = Boolean(plantCfg && Number(plantCfg.size || 1) > 1);
-      console.log(`[Action] 种植地块 #${landId} (${getSeedName(seedId)} / ID=${seedId})`);
-      try {
-        await this.client.call(PLANT_SVC, 'Plant', {
-          items: [
-            {
-              seed_id: seedId,
-              land_ids: [landId],
-              auto_slave: autoSlave,
-            },
-          ],
-        });
-        return seedId;
-      } catch (e) {
-        const msg = String(e?.message || '');
-        // 当前种子种光了 -> 记入已耗尽集合，切到背包里的下一种种子；背包全没了就自动去商店买
-        if ((msg.includes('1000019') || msg.includes('不足')) && attempt < 2) {
-          exhaustedSeedIds.add(seedId);
-          console.warn(`[Action] ${getSeedName(seedId)} 已种完，切换背包其他种子或商店补买...`);
-          seedId = await this.resolveSeedToPlant(Math.max(1, remainingEmpty), exhaustedSeedIds);
-          continue;
-        }
-        throw e;
-      }
-    }
-    return seedId;
+    const res = await this.plantEmptyLands([landId]);
+    if (res.plantedIds.length === 0) throw new Error('未能成功种植');
+    return preselectedSeedId;
   }
 
   resolveFertilizerIds() {
@@ -431,8 +519,9 @@ export class FarmActions {
     return [Number(CONFIG.farm.fertilizerId || 1011)];
   }
 
+  // 一键批量施肥：所有普通/有机施肥均以单次批量请求提交；若普通肥批次因个别地块已施过/成熟返回 1001024/1001025，则刷新筛选仍可施地块后再批量补一次
   async fertilize(landIds, explicitFertIds = null) {
-    const ids = Array.isArray(landIds) ? landIds : [landIds];
+    const ids = [...new Set((Array.isArray(landIds) ? landIds : [landIds]).map(Number).filter((n) => n > 0))];
     if (!ids.length) return 0;
     const fertIds = Array.isArray(explicitFertIds) ? explicitFertIds : this.resolveFertilizerIds();
     let appliedTypes = 0;
@@ -441,20 +530,38 @@ export class FarmActions {
       if (this.isFertilizerEmpty(fertilizerId)) continue;
       const label = fertilizerId === 1012 ? '有机化肥' : '普通化肥';
       try {
-        console.log(`[Action] 施${label} ${ids.length > 1 ? `(${ids.length} 块)` : `#${ids[0]}`}`);
+        console.log(`[Action] 一键批量施${label} (${ids.length} 块)`);
         await this.client.call(PLANT_SVC, 'Fertilize', {
           land_ids: ids,
           fertilizer_id: fertilizerId,
         });
+        this.fertilizerEmptyUntil.delete(Number(fertilizerId));
         appliedTypes += 1;
       } catch (e) {
         const msg = String(e?.message || '');
         if (msg.includes('1000019') || msg.includes('容器不足') || msg.includes('容器为空')) {
           console.warn(`[Action] ${label}容器已空，5 分钟内暂停施${label}`);
-          this.fertilizerEmptyUntil.set(fertilizerId, Date.now() + 5 * 60 * 1000);
+          this.fertilizerEmptyUntil.set(Number(fertilizerId), Date.now() + 5 * 60 * 1000);
           continue;
         }
         if (msg.includes('1001024') || msg.includes('1001025')) {
+          // 个别地块已施过或已成熟导致整批被拒时，重新拉取土地状态筛出仍可施普通肥的地块，再一次性批量补施
+          if (fertilizerId === 1011 && ids.length > 1) {
+            try {
+              const latest = await this.fetchLands();
+              const validSet = new Set(latest.filter((l) => l.canNormalFertilize).map((l) => l.id));
+              const retryIds = ids.filter((id) => validSet.has(id));
+              if (retryIds.length > 0 && retryIds.length < ids.length) {
+                console.log(`[Action] 重试一键批量施${label} (${retryIds.length} 块)`);
+                await this.client.call(PLANT_SVC, 'Fertilize', {
+                  land_ids: retryIds,
+                  fertilizer_id: fertilizerId,
+                });
+                this.fertilizerEmptyUntil.delete(Number(fertilizerId));
+                appliedTypes += 1;
+              }
+            } catch {}
+          }
           continue;
         }
         throw e;
@@ -485,17 +592,15 @@ export class FarmActions {
     return fastIds;
   }
 
-  // 对齐源站 farm/api.ts fertilizeOrganicLoop：对临近成熟地块逐块循环施有机肥催熟（1000~1500ms 间隔）
+  // 批量一键有机催熟循环：每轮把所有仍在生长的临熟地块打包成一次批量 Fertilize 请求，绝不逐块发包
   async fertilizeOrganicLoop(landIds, delayMsOverride = null) {
-    const ids = [...new Set((landIds || []).map(Number).filter((n) => n > 0))];
-    if (!ids.length || this.isFertilizerEmpty(1012)) return 0;
-    const maxOps = Math.min(240, ids.length * 20);
-    const active = [...ids];
-    let applied = 0;
-    let cursor = 0;
+    let active = [...new Set((landIds || []).map(Number).filter((n) => n > 0))];
+    if (!active.length || this.isFertilizerEmpty(1012)) return 0;
+    const maxRounds = 20;
+    let rounds = 0;
 
-    while (active.length > 0 && applied < maxOps) {
-      if (applied > 0) {
+    while (active.length > 0 && rounds < maxRounds) {
+      if (rounds > 0) {
         const waitMs =
           typeof delayMsOverride === 'number'
             ? delayMsOverride
@@ -504,14 +609,31 @@ export class FarmActions {
           await new Promise((r) => setTimeout(r, waitMs));
         }
       }
-      const landId = active[cursor % active.length];
       try {
-        await this.client.call(PLANT_SVC, 'Fertilize', {
-          land_ids: [landId],
+        const rep = await this.client.call(PLANT_SVC, 'Fertilize', {
+          land_ids: active,
           fertilizer_id: 1012,
         });
-        applied += 1;
-        cursor = (cursor + 1) % active.length;
+        this.fertilizerEmptyUntil.delete(1012);
+        rounds += 1;
+
+        // 根据回包里的最新阶段，踢掉已经成熟或枯萎的地块
+        const changed = Array.isArray(rep?.land) ? rep.land : [];
+        if (changed.length > 0) {
+          const nowMs = this.getServerNowMs();
+          const doneIds = new Set();
+          for (const land of changed) {
+            const id = Number(land?.id || 0);
+            if (!id) continue;
+            const phase = getCurrentPhaseVal(land.plant, nowMs);
+            if (!land.plant || Number(land.plant.id || 0) === 0 || phase === PHASE_MATURE || phase === PHASE_DEAD) {
+              doneIds.add(id);
+            }
+          }
+          if (doneIds.size > 0) {
+            active = active.filter((id) => !doneIds.has(id));
+          }
+        }
       } catch (e) {
         const msg = String(e?.message || '');
         if (msg.includes('1000019') || msg.includes('容器不足') || msg.includes('容器为空')) {
@@ -519,16 +641,22 @@ export class FarmActions {
           this.fertilizerEmptyUntil.set(1012, Date.now() + 5 * 60 * 1000);
           break;
         }
-        // 当前地块已成熟或无法继续施肥，移出催熟队列继续下一块
-        const idx = active.indexOf(landId);
-        if (idx >= 0) active.splice(idx, 1);
-        if (active.length > 0) cursor = cursor % active.length;
+        // 部分地块已成熟导致本批被拒：刷新土地筛出仍在生长的地块后继续批量催熟
+        try {
+          const latest = await this.fetchLands();
+          const growingSet = new Set(latest.filter((l) => l.isGrowing).map((l) => l.id));
+          const nextActive = active.filter((id) => growingSet.has(id));
+          if (nextActive.length === 0 || nextActive.length === active.length) break;
+          active = nextActive;
+        } catch {
+          break;
+        }
       }
     }
-    if (applied > 0) {
-      console.log(`[Action] 智能有机肥催熟完成（${ids.length} 块地，共施有机肥 ${applied} 次）`);
+    if (rounds > 0) {
+      console.log(`[Action] 一键批量有机催熟完成（共 ${rounds} 轮批量施肥）`);
     }
-    return applied;
+    return rounds;
   }
 
   async careBatch(waterIds = [], weedIds = [], insectIds = [], socialEventItemIds = [], fallbackLandId = 0) {

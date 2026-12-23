@@ -5,7 +5,9 @@ REF_DIR="$PROJECT_DIR/qq-farm-bot-li"
 REPO_URL="${1:-https://github.com/muyuewang/qq-farm-bot-li.git}"
 
 if [ -d "$REF_DIR/.git" ]; then
-  git -C "$REF_DIR" pull --ff-only
+  BRANCH="$(git -C "$REF_DIR" symbolic-ref --short HEAD 2>/dev/null || echo main)"
+  git -C "$REF_DIR" fetch --depth 1 origin "$BRANCH"
+  git -C "$REF_DIR" reset --hard "origin/$BRANCH"
 else
   rm -rf "$REF_DIR"
   git clone --depth 1 "$REPO_URL" "$REF_DIR"

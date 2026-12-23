@@ -1,8 +1,13 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import util from 'node:util';
 
 const MAX_LOGS = 200;
+const LOG_RETENTION_DAYS = 7;
+const LOG_DIR = path.resolve(process.cwd(), 'logs');
 const logs = [];
 let installed = false;
+let lastPruneDateKey = '';
 
 const rawConsole = {
   log: console.log.bind(console),
@@ -79,11 +84,53 @@ function useColor() {
   return Boolean(process.stdout && process.stdout.isTTY);
 }
 
+function formatDateKey(date = new Date()) {
+  const yyyy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
 function formatTime(date = new Date()) {
   const hh = String(date.getHours()).padStart(2, '0');
   const mm = String(date.getMinutes()).padStart(2, '0');
   const ss = String(date.getSeconds()).padStart(2, '0');
   return `${hh}:${mm}:${ss}`;
+}
+
+function pruneOldLogs(todayKey) {
+  if (lastPruneDateKey === todayKey) return;
+  lastPruneDateKey = todayKey;
+  try {
+    if (!fs.existsSync(LOG_DIR)) return;
+    const cutoffMs = Date.now() - LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+    for (const name of fs.readdirSync(LOG_DIR)) {
+      if (!/^farm-\d{4}-\d{2}-\d{2}\.log$/.test(name)) continue;
+      const fullPath = path.join(LOG_DIR, name);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.mtimeMs < cutoffMs) fs.unlinkSync(fullPath);
+      } catch {}
+    }
+  } catch {}
+}
+
+function appendLogFile(date, level, rawBody) {
+  if (process.env.DISABLE_FILE_LOG === '1') return;
+  try {
+    const dateKey = formatDateKey(date);
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    pruneOldLogs(dateKey);
+    const filePath = path.join(LOG_DIR, `farm-${dateKey}.log`);
+    const ts = formatTime(date);
+    const { tag, body } = parseTagAndBody(rawBody);
+    const line = `[${dateKey} ${ts}] [${level}] [${tag}] ${body}\n`;
+    fs.appendFileSync(filePath, line, 'utf8');
+  } catch {}
+}
+
+export function getLogFilePath(date = new Date()) {
+  return path.join(LOG_DIR, `farm-${formatDateKey(date)}.log`);
 }
 
 function displayWidth(str) {
@@ -143,9 +190,10 @@ function formatConsoleLine(ts, level, rawBody) {
   return `${timeStr} ${lvlStr} ${tagStr} ${bodyStr}`;
 }
 
-function pushAndPrint(plainLine, consoleLine, level) {
+function pushAndPrint(plainLine, consoleLine, level, date, rawBody) {
   logs.push(plainLine);
   if (logs.length > MAX_LOGS) logs.shift();
+  appendLogFile(date, level, rawBody);
   if (level === 'ERROR') rawConsole.error(consoleLine);
   else if (level === 'WARN') rawConsole.warn(consoleLine);
   else rawConsole.log(consoleLine);
@@ -153,14 +201,15 @@ function pushAndPrint(plainLine, consoleLine, level) {
 
 export function writeLog(msg, level = 'INFO') {
   const text = typeof msg === 'string' ? msg : util.format(msg);
-  const ts = formatTime();
+  const now = new Date();
+  const ts = formatTime(now);
   const lines = text.split(/\r?\n/);
   for (const part of lines) {
     if (!part.trim()) continue;
     const plain = PREFIXED_RE.test(part) ? part : `[${ts}] [${level}] ${part}`;
     const body = PREFIXED_RE.test(part) ? part.replace(PREFIXED_RE, '') : part;
     const styled = formatConsoleLine(ts, level, body);
-    pushAndPrint(plain, styled, level);
+    pushAndPrint(plain, styled, level, now, body);
   }
 }
 

@@ -6,6 +6,8 @@ const byPlantId = new Map();
 const byFruitId = new Map();
 const bySeedId = new Map();
 const itemInfoMap = new Map();
+const landConfigById = new Map();
+const landConfigByCoord = new Map();
 
 // 与源站 InvalidPlants.json 一致，过滤无效测试作物/种子
 const INVALID_PLANT_IDS = new Set([2020002]);
@@ -101,6 +103,29 @@ function ensureLoaded() {
       console.warn('[PlantData] 加载 data/MCItemInfo.json 失败:', e.message);
     }
   }
+
+  // 4. 加载土地坐标表 Land.json（支持 2x2 等多格作物布局计算）
+  const landPath = path.resolve(process.cwd(), 'data', 'Land.json');
+  if (fs.existsSync(landPath)) {
+    try {
+      const list = JSON.parse(fs.readFileSync(landPath, 'utf-8'));
+      if (Array.isArray(list)) {
+        for (const row of list) {
+          const id = Number(row?.id || 0);
+          if (id <= 0) continue;
+          const x = Number(row.grid_x);
+          const y = Number(row.grid_y);
+          const entry = { id, grid_x: x, grid_y: y };
+          landConfigById.set(id, entry);
+          if (Number.isFinite(x) && Number.isFinite(y)) {
+            landConfigByCoord.set(`${x},${y}`, entry);
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[PlantData] 加载 data/Land.json 失败:', e.message);
+    }
+  }
 }
 
 export function isInvalidSeedId(seedId) {
@@ -172,4 +197,76 @@ export function getSeedName(id) {
   const info = itemInfoMap.get(numId);
   if (info?.name) return info.name;
   return `种子#${id}`;
+}
+
+export function getLandConfigById(landId) {
+  ensureLoaded();
+  return landConfigById.get(Number(landId)) || null;
+}
+
+export function getLandConfigByCoordinate(x, y) {
+  ensureLoaded();
+  return landConfigByCoord.get(`${Number(x)},${Number(y)}`) || null;
+}
+
+// 对齐源站 land-analysis.ts buildPlantingLayouts：为 size x size 作物枚举所有完整空地布局
+export function buildPlantingLayouts(availableLandIds, plantSize = 1) {
+  ensureLoaded();
+  const size = Math.max(1, Number(plantSize || 1));
+  const orderedIds = [...new Set((availableLandIds || []).map(Number).filter((n) => n > 0))];
+  if (size === 1) {
+    return orderedIds.map((id) => ({ anchorLandId: id, landIds: [id] }));
+  }
+  const available = new Set(orderedIds);
+  const layouts = [];
+  const seen = new Set();
+  for (const anchorLandId of orderedIds) {
+    const anchor = landConfigById.get(anchorLandId);
+    if (!anchor) continue;
+    const footprint = [];
+    let complete = true;
+    for (let yOff = 0; yOff < size && complete; yOff++) {
+      for (let xOff = 0; xOff < size; xOff++) {
+        const land = landConfigByCoord.get(`${anchor.grid_x + xOff},${anchor.grid_y + yOff}`);
+        const id = Number(land?.id || 0);
+        if (!id || !available.has(id)) {
+          complete = false;
+          break;
+        }
+        footprint.push(id);
+      }
+    }
+    if (!complete) continue;
+    const key = [...footprint].sort((a, b) => a - b).join(',');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    layouts.push({ anchorLandId, landIds: footprint });
+  }
+  return layouts;
+}
+
+// 对齐源站 land-analysis.ts selectNonOverlappingLayouts：选出最多 maxCount 组互不重叠布局
+export function selectNonOverlappingLayouts(layouts, maxCount) {
+  const source = Array.isArray(layouts) ? layouts : [];
+  const limit = Math.max(0, Number(maxCount || 0));
+  if (limit === 0 || source.length === 0) return [];
+
+  let best = [];
+  function visit(index, selected, occupied) {
+    if (selected.length > best.length) best = [...selected];
+    if (selected.length >= limit || index >= source.length) return;
+    if (selected.length + source.length - index <= best.length) return;
+
+    const layout = source[index];
+    if (layout.landIds.every((id) => !occupied.has(id))) {
+      const nextOccupied = new Set(occupied);
+      layout.landIds.forEach((id) => nextOccupied.add(id));
+      selected.push(layout);
+      visit(index + 1, selected, nextOccupied);
+      selected.pop();
+    }
+    visit(index + 1, selected, occupied);
+  }
+  visit(0, [], new Set());
+  return best.slice(0, limit);
 }

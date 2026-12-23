@@ -102,10 +102,12 @@ function loadAnimalTables() {
   let labAnimals = [];
   let ranchLevels = [];
   const ranchItemTypeMap = new Map();
+  const facilityMap = new Map();
   try {
     const labPath = path.resolve(process.cwd(), 'data', 'MCLabConfig.json');
     const levelPath = path.resolve(process.cwd(), 'data', 'BigFarmLevel.json');
     const itemPath = path.resolve(process.cwd(), 'data', 'MCItemInfo.json');
+    const facilityPath = path.resolve(process.cwd(), 'data', 'MCFacilityConfig.json');
     if (fs.existsSync(labPath)) labAnimals = JSON.parse(fs.readFileSync(labPath, 'utf-8'));
     if (fs.existsSync(levelPath)) ranchLevels = JSON.parse(fs.readFileSync(levelPath, 'utf-8'));
     if (fs.existsSync(itemPath)) {
@@ -116,11 +118,18 @@ function loadAnimalTables() {
         if (id > 0 && type > 0) ranchItemTypeMap.set(id, type);
       }
     }
+    if (fs.existsSync(facilityPath)) {
+      const facs = JSON.parse(fs.readFileSync(facilityPath, 'utf-8'));
+      for (const row of facs) {
+        const id = Number(row?.facility_id || 0);
+        if (id > 0) facilityMap.set(id, row);
+      }
+    }
   } catch {}
-  return { animalMap, cubMap, labAnimals, ranchLevels, ranchItemTypeMap };
+  return { animalMap, cubMap, labAnimals, ranchLevels, ranchItemTypeMap, facilityMap };
 }
 
-const { animalMap, cubMap, labAnimals, ranchLevels, ranchItemTypeMap } = loadAnimalTables();
+const { animalMap, cubMap, labAnimals, ranchLevels, ranchItemTypeMap, facilityMap } = loadAnimalTables();
 
 export function matchesFeedStage(animal, strategy, nowMs) {
   const mode = String(strategy || 'all').toLowerCase();
@@ -444,12 +453,21 @@ export class RanchActions {
       activeBag = await fetchRanchBag();
     }
 
-    // 阶段 3：出售产物 + 动物培育所 + 集市粑粑换有机肥
+    // 阶段 3：出售产物 + 建筑升级 + 动物培育所 + 集市粑粑换有机肥
     if (!this.completedPhases.has('sell_lab_market')) {
       if (CONFIG.farm.autoRanchSell && activeBag) {
         const sold = await this.sellRanchProducts(activeBag);
         if (sold > 0) {
           ops += sold;
+          const freshBag = await fetchRanchBag();
+          if (freshBag) activeBag = freshBag;
+        }
+      }
+      if (CONFIG.farm.autoRanchUpgrade && activeBag) {
+        const upgOps = await this.upgradeEligibleBuildings(facilities, activeBag);
+        if (upgOps > 0) {
+          ops += upgOps;
+          facilities = await this.refreshFacilities(facilities);
           const freshBag = await fetchRanchBag();
           if (freshBag) activeBag = freshBag;
         }
@@ -683,6 +701,75 @@ export class RanchActions {
         } catch (e) {
           this.log(`[牧场] 完成升级 #${instId} 跳过: ${e.message}`, 'WARN');
         }
+      }
+    }
+
+    return ops;
+  }
+
+  async upgradeEligibleBuildings(facilities, bag) {
+    if (facilityMap.size === 0) return 0;
+    const ranchLevel = getRanchLevel(bag);
+    let ranchCoins = getBagItemCount(bag, 1007);
+    let ops = 0;
+
+    // 仅自动升级窝(6)、棚(7)、牧草机(8)，严格仅消耗牧场币(1007)
+    const candidates = (facilities || []).filter(
+      (f) =>
+        [6, 7, 8].includes(Number(f?.module_type || 0)) &&
+        Number(f?.state) === 1 &&
+        Number(f?.upgrade_state || 0) === 0 &&
+        Number(f?.instance_id || 0) > 0
+    );
+
+    for (const f of candidates) {
+      const instId = Number(f.instance_id);
+      const current = facilityMap.get(Number(f.facility_id || 0));
+      const nextId = Number(current?.next_facility_id || 0);
+      const next = nextId > 0 ? facilityMap.get(nextId) : null;
+      if (!next) continue;
+
+      const cond = String(next.upgrade_conditions || '').trim();
+      const levelMatch = /^RANCH_LEVEL:(\d+)$/.exec(cond);
+      if (levelMatch && ranchLevel < Number(levelMatch[1])) continue;
+
+      // 先按静态配置快速预检，避免明显买不起或非牧场币时多发 RPC
+      const cfgCostStr = String(next.upgrade_cost || '').trim();
+      if (cfgCostStr) {
+        const parts = cfgCostStr.split(/[,;]/).map((s) => s.trim()).filter(Boolean);
+        let cfgValid = parts.length > 0;
+        let cfgTotal = 0;
+        for (const p of parts) {
+          const [idStr, cntStr] = p.split(':');
+          if (Number(idStr) !== 1007 || !(Number(cntStr) > 0)) {
+            cfgValid = false;
+            break;
+          }
+          cfgTotal += Number(cntStr);
+        }
+        if (!cfgValid || ranchCoins < cfgTotal) continue;
+      }
+
+      const detail = await this.client
+        .call(HOMESTEAD_SVC, 'GetFacilityDetail', { instance_id: instId })
+        .catch(() => null);
+      const costs = Array.isArray(detail?.info?.upgrade_cost) ? detail.info.upgrade_cost : [];
+      if (costs.length === 0) continue;
+      if (!costs.every((c) => Number(c?.id) === 1007 && Number(c?.count || 0) > 0)) continue;
+      const totalCost = costs.reduce((sum, c) => sum + Number(c.count || 0), 0);
+      if (totalCost <= 0 || ranchCoins < totalCost) continue;
+
+      await this.guard.waitAction();
+      try {
+        await this.client.call(HOMESTEAD_SVC, 'UpgradeBuilding', { inst_id: instId });
+        ranchCoins = Math.max(0, ranchCoins - totalCost);
+        ops += 1;
+        const name = next.name || current?.name || `设施#${instId}`;
+        this.log(
+          `[牧场] 已发起建筑升级: ${name} Lv.${Number(current?.level || 0)} -> Lv.${Number(next.level || 0)}（消耗牧场币 ${totalCost}）`
+        );
+      } catch (e) {
+        this.log(`[牧场] 建筑升级跳过(#${instId}): ${e.message}`, 'WARN');
       }
     }
 

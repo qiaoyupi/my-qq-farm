@@ -381,32 +381,19 @@ export class FarmScheduler {
       }
     }
 
-    // 3. 连续种植空地 + 批量施肥（含多季进入下一季补肥 & 生长中仍可施普通肥地块）
+    // 3. 连续种植空地（优先背包种子 + 支持 2x2 布局 + 失败自动跳过下一颗）+ 一键批量施普通肥
     const emptyLands = CONFIG.farm.autoPlant ? lands.filter((l) => l.isEmpty) : [];
-    let chosenSeedId = 0;
-    const exhaustedSeedIds = new Set();
-    if (emptyLands.length > 0) {
-      chosenSeedId = await this.actions.resolveSeedToPlant(emptyLands.length, exhaustedSeedIds);
-    }
     const plantedIds = [];
-    let remainingEmpty = emptyLands.length;
-    for (const land of emptyLands) {
-      await this.guard.waitAction();
-      try {
-        chosenSeedId = await this.actions.plantBestSeed(
-          land.id,
-          chosenSeedId,
-          remainingEmpty,
-          exhaustedSeedIds
-        );
-        land.isEmpty = false;
-        remainingEmpty = Math.max(0, remainingEmpty - 1);
-        plantedIds.push(land.id);
-        opCount++;
+    if (emptyLands.length > 0) {
+      const plantRes = await this.actions.plantEmptyLands(
+        emptyLands.map((l) => l.id),
+        () => this.guard.waitAction(),
+        (m, lvl) => this.log(m, lvl)
+      );
+      if (plantRes.plantedIds.length > 0) {
+        plantedIds.push(...plantRes.plantedIds);
+        opCount += plantRes.opCount;
         mutated = true;
-      } catch (e) {
-        this.log(`[农田] 地块 #${land.id} 种植跳过: ${e.message}`, 'WARN');
-        chosenSeedId = 0;
       }
     }
 
@@ -453,7 +440,7 @@ export class FarmScheduler {
       this.lastLandCount = allLands.filter((l) => l.unlocked).length;
     }
 
-    // 5. smart 模式智能有机催熟（对齐源站 farm/ripening.ts + scheduler.ts：仅对距离成熟 <= 300 秒的地块循环施有机肥，催熟后立刻补收/卖果/多季补普通肥）
+    // 5. smart 模式一键批量有机催熟：催熟后立刻补收/卖果/铲除/重种，并对新种与多季地块一次性批量补普通肥
     if (CONFIG.farm.autoFertilize && String(CONFIG.farm.fertilizerMode || 'smart').toLowerCase() === 'smart') {
       const fastIds = this.actions.getFastMatureLandIds(lands);
       if (fastIds.length > 0) {
@@ -494,14 +481,25 @@ export class FarmScheduler {
                 await this.daily.sellAllFruits().catch((e) => this.log(`催熟收获后出售失败: ${e.message}`, 'WARN'));
               }
               const postClass = await this.actions.classifyHarvestedLands(postIds, postReplies);
+              let replantedIds = [];
               if (CONFIG.farm.autoClear && postClass.removable.length > 0) {
                 await this.guard.waitAction();
                 await this.actions.clear(postClass.removable).catch(() => {});
                 opCount += postClass.removable.length;
+                if (CONFIG.farm.autoPlant) {
+                  const replantRes = await this.actions.plantEmptyLands(
+                    postClass.removable,
+                    () => this.guard.waitAction(),
+                    (m, lvl) => this.log(m, lvl)
+                  );
+                  replantedIds = replantRes.plantedIds;
+                  opCount += replantRes.opCount;
+                }
               }
-              if (postClass.growing.length > 0) {
+              const postNormalTargets = [...new Set([...replantedIds, ...postClass.growing])];
+              if (postNormalTargets.length > 0) {
                 await this.guard.waitAction();
-                await this.actions.fertilizeNormalOnly(postClass.growing).catch(() => {});
+                await this.actions.fertilizeNormalOnly(postNormalTargets).catch(() => {});
               }
               await this.guard.waitAction();
               allLands = await this.actions.fetchLands();
@@ -528,10 +526,16 @@ export class FarmScheduler {
   pickNextDaytimeWake(now) {
     const candidates = [];
 
+    const smartSec = Number(CONFIG.farm.fertilizerSmartSeconds || 300);
+    const farmIsSmart =
+      String(CONFIG.farm.fertilizerMode || 'smart').toLowerCase() === 'smart' &&
+      Number.isFinite(this.nextFarmMatureAt) &&
+      this.nextFarmAt < this.nextFarmMatureAt &&
+      this.nextFarmMatureAt - this.nextFarmAt <= smartSec * 1000 + 15_000;
     const farmIsMature = Number.isFinite(this.nextFarmMatureAt) && this.nextFarmAt <= this.nextFarmMatureAt + 15_000;
     candidates.push({
       at: this.nextFarmAt || now + 90_000,
-      reason: farmIsMature ? '农田成熟' : '农田巡查',
+      reason: farmIsSmart ? '农田催熟' : farmIsMature ? '农田成熟' : '农田巡查',
     });
 
     if (this.ranch.isUnlocked() && (CONFIG.farm.autoRanch || CONFIG.farm.stealFriendRanch)) {
@@ -605,7 +609,7 @@ export class FarmScheduler {
       let farmOpCount = 0;
       let ranAnyCategory = false;
 
-      // 1. 自家农田（精准按最早成熟时间唤醒 + 服务端 LandsNotify/FarmSocialEventsNotify 实时推送 + 15~20m 低频兜底）
+      // 1. 自家农田（精准按最早成熟/催熟时间唤醒 + 服务端 LandsNotify/FarmSocialEventsNotify 实时推送 + 15~20m 低频兜底）
       if (isNight || now >= this.nextFarmAt) {
         const { opCount, earliestMatureMs } = await this.runFarmCategory();
         farmOpCount = opCount;
@@ -617,7 +621,17 @@ export class FarmScheduler {
           earliestMatureMs < Infinity
             ? Math.max(afterFarm + 15_000, earliestMatureMs + randBetween(5_000, 15_000))
             : Infinity;
-        this.nextFarmAt = Math.min(pollAt, matureAt);
+        const smartLeadMs = Math.max(0, Number(CONFIG.farm.fertilizerSmartSeconds || 300) - 10) * 1000;
+        const smartAt =
+          CONFIG.farm.autoFertilize &&
+          String(CONFIG.farm.fertilizerMode || 'smart').toLowerCase() === 'smart' &&
+          !this.actions.isFertilizerEmpty(1012) &&
+          earliestMatureMs < Infinity &&
+          smartLeadMs > 0 &&
+          earliestMatureMs - smartLeadMs > afterFarm + 15_000
+            ? earliestMatureMs - smartLeadMs
+            : Infinity;
+        this.nextFarmAt = Math.min(pollAt, matureAt, smartAt);
       }
 
       // 2. 日常 / 活动 / 宠物 / 旅行（各子模块自带每日或 10~30 分钟冷却，15 分钟统一巡检一次）
