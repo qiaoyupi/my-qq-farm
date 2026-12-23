@@ -63,6 +63,7 @@ export const CONFIG = {
     autoAcceptFriends: true,      // 自动同意好友申请
     helpFriends: true,            // 帮好友浇水/除草/除虫
     stopHelpWhenExpLimit: true,   // 帮扶经验达今日上限后停止纯帮扶进门（跨日自动恢复）
+    helpProtectDogIgnoreExpLimit: true, // 帮扶经验满后，仍继续帮已确认养护主犬的好友刷「同气连枝」礼包
     stealFriends: true,           // 偷好友成熟作物
     friendFarmMaxPerRound: 8,     // 好友农场单轮最多拜访人数（顺序轮转）
     stealFriendRanch: true,       // 偷好友牧场产物

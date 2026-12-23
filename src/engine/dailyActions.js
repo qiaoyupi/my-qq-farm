@@ -14,6 +14,7 @@ const ILLUSTRATED_SVC = 'gamepb.illustratedpb.IllustratedService';
 const SOLAR_SVC = 'gamepb.solartermspb.SolarTermsV2Service';
 const MYSTERY_SVC = 'gamepb.mysteryshoppb.MysteryShopService';
 const SHOP_SVC = 'gamepb.shoppb.ShopService';
+const ACTIVITY_SVC = 'gamepb.activitypb.ActivityService';
 const GOLD_ITEM_ID = 1001;
 const GOLD_BEAN_ITEM_ID = 1005;
 const LIMITED_MALL_SLOT_TYPE = 5;
@@ -22,6 +23,7 @@ const GOLD_BEAN_COLLECTION_GIFT_ITEM_ID = 101619;
 const RARE_SHOP_ID = 8;
 const PERIODIC_CHECK_MS = 30 * 60 * 1000;
 const ILLUSTRATED_CHECK_MS = 5 * 60 * 1000;
+const ACTIVITY_WINDOWS_TTL_MS = 5 * 60 * 1000;
 
 let cachedSolarConfig = null;
 function loadSolarConfig() {
@@ -55,6 +57,34 @@ function isLocked(item) {
   return item?.locked === true || item?.locked === 1 || item?.locked === '1';
 }
 
+export function isSellConditionSatisfied(condition, context = {}) {
+  const parts = String(condition || '')
+    .split(';')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const sep = part.indexOf(':');
+      if (sep < 0) return { type: part, value: '' };
+      return { type: part.slice(0, sep).trim(), value: part.slice(sep + 1).trim() };
+    });
+  if (parts.length === 0) return false;
+  const nowSec = Number(context.nowSec) || Math.floor(Date.now() / 1000);
+  return parts.every(({ type, value }) => {
+    if (type === '道具过期后') {
+      const expireTime = Number(context.expireTime || 0);
+      return expireTime > 0 && nowSec >= expireTime;
+    }
+    if (!context.activityWindowsLoaded || !value) return false;
+    const win = context.activityWindows?.get(value);
+    const ended = !win || win.endTime <= nowSec;
+    const active = Boolean(win && win.beginTime <= nowSec && nowSec <= win.endTime);
+    if (type === '活动结束后') return ended;
+    if (type === '活动结束前') return !ended;
+    if (type === '活动区间外') return !active;
+    return false;
+  });
+}
+
 export class DailyActions {
   constructor(client, guard, logFn = (m) => console.log(m)) {
     this.client = client;
@@ -70,6 +100,9 @@ export class DailyActions {
     this.lastMysteryCheckAt = 0;
     this.lastRareShopCheckAt = 0;
     this.lastMysteryBoughtKey = '';
+    this.activityWindows = new Map();
+    this.activityWindowsLoadedAt = 0;
+    this.activityWindowsLoaded = false;
   }
 
   isDoneToday(key) {
@@ -131,10 +164,65 @@ export class DailyActions {
     }
   }
 
+  async getSellConditionContext() {
+    const now = Date.now();
+    const nowSec = this.client.getServerTimeSec ? this.client.getServerTimeSec() : Math.floor(now / 1000);
+    const fresh = this.activityWindowsLoaded && now - this.activityWindowsLoadedAt < ACTIVITY_WINDOWS_TTL_MS;
+    if (!fresh) {
+      try {
+        const reply = await this.client.call(ACTIVITY_SVC, 'List', { game_scene_id: 1 }, 10000, {
+          reqType: 'gamepb.activitypb.ActivityListRequest',
+          respType: 'gamepb.activitypb.ActivityListReply',
+        });
+        const nextWindows = new Map();
+        for (const row of reply?.activity_windows || []) {
+          const id = String(Number(row?.id || 0) || '').trim();
+          if (!id) continue;
+          nextWindows.set(id, {
+            id,
+            name: String(row?.name || ''),
+            beginTime: Number(row?.begin_time || 0),
+            endTime: Number(row?.end_time || 0),
+          });
+        }
+        if (nextWindows.size === 0) {
+          const stack = [...(reply?.activities || [])];
+          while (stack.length > 0) {
+            const node = stack.pop();
+            const act = node?.activity;
+            const id = String(Number(act?.activity_id || 0) || '').trim();
+            if (id) {
+              nextWindows.set(id, {
+                id,
+                name: String(act?.name || ''),
+                beginTime: Number(act?.begin_time || 0),
+                endTime: Number(act?.end_time || 0),
+              });
+            }
+            if (Array.isArray(node?.children)) stack.push(...node.children);
+          }
+        }
+        if (nextWindows.size > 0) {
+          this.activityWindows = nextWindows;
+          this.activityWindowsLoaded = true;
+          this.activityWindowsLoadedAt = now;
+        }
+      } catch {
+        // 拉取失败时保持 activityWindowsLoaded 原状态，受活动条件限制的果实默认不误卖
+      }
+    }
+    return {
+      nowSec,
+      activityWindows: this.activityWindows,
+      activityWindowsLoaded: this.activityWindowsLoaded,
+    };
+  }
+
   async sellAllFruits() {
     const bag = await this.client.call(ITEM_SVC, 'Bag', {});
     const items = getBagItems(bag);
     const toSell = [];
+    let sellCtx = null;
 
     for (const it of items) {
       const id = Number(it.id || 0);
@@ -145,8 +233,17 @@ export class DailyActions {
       if (it.show?.restriction?.text) continue; // 服务端明确标注限售的条目直接跳过
 
       const info = getItemInfo(id);
+      const hasNormalSells = Boolean(info?.sells && info.sells.trim());
+      const hasCondSells = Boolean(info?.sell_cond && info?.cond_sells && info.cond_sells.trim());
+      if (!hasNormalSells && hasCondSells) {
+        if (!sellCtx) sellCtx = await this.getSellConditionContext();
+        const expireTime = Number(it.expire_time || 0);
+        if (!isSellConditionSatisfied(info.sell_cond, { ...sellCtx, expireTime })) {
+          continue;
+        }
+      }
       const hasProtocolPrice = Number(it.show?.sell_price?.id || 0) > 0 && Number(it.show?.sell_price?.count || 0) > 0;
-      if (info && !hasProtocolPrice && !info.sells && !info.cond_sells) continue;
+      if (info && !hasProtocolPrice && !hasNormalSells && !hasCondSells) continue;
 
       const payload = { id, count };
       const uidStr = it.uid != null ? String(it.uid).trim() : '';

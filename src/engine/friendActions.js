@@ -7,6 +7,7 @@ const PLANT_SVC = 'gamepb.plantpb.PlantService';
 const PHASE_MATURE = 6;
 const SCAN_INTERVAL_MS = 2 * 60 * 1000;
 const HELP_LIMIT_OP_IDS = [10001, 10002, 10005, 10006, 10007];
+const PROTECT_DOG_ID = 90021;
 
 function todayKey() {
   const d = new Date();
@@ -31,6 +32,7 @@ export class FriendActions {
     this.lastRunAt = 0;
     this.lastResetDate = todayKey();
     this.operationLimits = new Map();
+    this.friendDogMap = new Map();
     this.canGetHelpExp = true;
     this.nextFriendIndex = 0;
   }
@@ -40,12 +42,32 @@ export class FriendActions {
     if (this.lastResetDate !== today) {
       const wasDisabled = !this.canGetHelpExp;
       this.operationLimits.clear();
+      this.friendDogMap.clear();
       this.canGetHelpExp = true;
       this.lastResetDate = today;
       if (wasDisabled) {
         this.log('[好友] 跨日重置，已自动恢复好友帮扶');
       }
     }
+  }
+
+  recordFriendDog(gid, enterReply) {
+    const numGid = Number(gid || 0);
+    if (numGid <= 0 || !enterReply) return;
+    const dogInfo = enterReply.brief_dog_info ?? enterReply.briefDogInfo;
+    const dogId = Math.max(0, Number(dogInfo?.dog_id ?? dogInfo?.dogId ?? 0));
+    this.friendDogMap.set(numGid, dogId);
+  }
+
+  hasProtectDog(gid) {
+    return this.friendDogMap.get(Number(gid || 0)) === PROTECT_DOG_ID;
+  }
+
+  hasAnyProtectDog() {
+    for (const dogId of this.friendDogMap.values()) {
+      if (dogId === PROTECT_DOG_ID) return true;
+    }
+    return false;
   }
 
   updateOperationLimits(limits) {
@@ -76,7 +98,10 @@ export class FriendActions {
   markHelpExpLimitReached() {
     if (!this.canGetHelpExp) return;
     this.canGetHelpExp = false;
-    this.log('[好友] 今日帮扶经验已达上限，停止纯帮扶进门（跨日自动恢复）');
+    const suffix = CONFIG.farm.helpProtectDogIgnoreExpLimit
+      ? '（已确认养护主犬的好友仍继续帮扶刷礼包，跨日全量恢复）'
+      : '（跨日自动恢复）';
+    this.log(`[好友] 今日帮扶经验已达上限，停止普通好友纯帮扶进门${suffix}`);
   }
 
   async checkExpGainAfterHelp(beforeExp) {
@@ -91,6 +116,17 @@ export class FriendActions {
 
   isHelpAllowed() {
     return Boolean(CONFIG.farm.helpFriends) && (!CONFIG.farm.stopHelpWhenExpLimit || this.canGetHelpExp);
+  }
+
+  isHelpAllowedForFriend(gid, enterReply = null) {
+    if (!CONFIG.farm.helpFriends) return false;
+    if (this.isHelpAllowed()) return true;
+    if (!CONFIG.farm.helpProtectDogIgnoreExpLimit) return false;
+    if (enterReply) {
+      const dogInfo = enterReply.brief_dog_info ?? enterReply.briefDogInfo;
+      if (Number(dogInfo?.dog_id ?? dogInfo?.dogId ?? 0) === PROTECT_DOG_ID) return true;
+    }
+    return this.hasProtectDog(gid);
   }
 
   async runRoutine(force = false) {
@@ -111,7 +147,11 @@ export class FriendActions {
     if (!CONFIG.farm.helpFriends && !CONFIG.farm.stealFriends) {
       return { visited: 0, totalHelp: 0, totalSteal: 0 };
     }
-    if (!CONFIG.farm.stealFriends && !this.isHelpAllowed()) {
+    const canBypassHelpLimit =
+      Boolean(CONFIG.farm.helpFriends) &&
+      Boolean(CONFIG.farm.helpProtectDogIgnoreExpLimit) &&
+      this.hasAnyProtectDog();
+    if (!CONFIG.farm.stealFriends && !this.isHelpAllowed() && !canBypassHelpLimit) {
       return { visited: 0, totalHelp: 0, totalSteal: 0 };
     }
 
@@ -121,9 +161,8 @@ export class FriendActions {
     });
     if (!allFriends.length) return { visited: 0, totalHelp: 0, totalSteal: 0 };
 
-    // 优先利用好友摘要只访问有可偷/可帮扶的好友（帮扶经验满后过滤掉纯帮扶好友）
+    // 优先利用好友摘要只访问有可偷/可帮扶的好友（帮扶经验满后过滤普通纯帮扶，但保留已确认养护主犬的好友）
     const hasPlantSummary = allFriends.some((f) => Boolean(f.plant));
-    const helpAllowed = this.isHelpAllowed();
     const candidates = hasPlantSummary
       ? allFriends
           .map((f) => {
@@ -131,16 +170,18 @@ export class FriendActions {
             if (!p) return null;
             const canSteal = CONFIG.farm.stealFriends && Number(p.steal_plant_num || 0) > 0;
             const canHelp =
-              helpAllowed &&
+              this.isHelpAllowedForFriend(f.gid) &&
               (Number(p.dry_num || 0) > 0 || Number(p.weed_num || 0) > 0 || Number(p.insect_num || 0) > 0);
             return canSteal || canHelp ? { friend: f, canSteal, canHelp } : null;
           })
           .filter(Boolean)
-      : allFriends.map((f) => ({
-          friend: f,
-          canSteal: Boolean(CONFIG.farm.stealFriends),
-          canHelp: helpAllowed,
-        }));
+      : allFriends
+          .map((f) => ({
+            friend: f,
+            canSteal: Boolean(CONFIG.farm.stealFriends),
+            canHelp: this.isHelpAllowedForFriend(f.gid),
+          }))
+          .filter((item) => item.canSteal || item.canHelp);
 
     if (!candidates.length) return { visited: 0, totalHelp: 0, totalSteal: 0 };
 
@@ -160,7 +201,7 @@ export class FriendActions {
     let totalSteal = 0;
 
     for (const item of batch) {
-      if (!item.canSteal && !this.isHelpAllowed()) continue;
+      if (!item.canSteal && !this.isHelpAllowedForFriend(item.friend.gid)) continue;
       const gid = Number(item.friend.gid);
       const res = await this.visitOneFriend(gid);
       visited++;
@@ -182,6 +223,7 @@ export class FriendActions {
     await this.guard.waitAction();
     try {
       const enter = await this.client.call(VISIT_SVC, 'Enter', { host_gid: gid, reason: 2 });
+      this.recordFriendDog(gid, enter);
       const lands = enter?.lands || [];
       const slaveIds = new Set();
       for (const l of lands) {
@@ -196,7 +238,7 @@ export class FriendActions {
       const waterIds = [];
       const farmIds = [];
       const stealIds = [];
-      const helpAllowed = this.isHelpAllowed();
+      const helpAllowed = this.isHelpAllowedForFriend(gid, enter);
 
       for (const l of lands) {
         if (!l?.unlocked || !l?.plant || Number(l.plant.id || 0) === 0) continue;
@@ -235,7 +277,7 @@ export class FriendActions {
         }
       }
 
-      if (waterIds.length > 0 && this.isHelpAllowed()) {
+      if (waterIds.length > 0 && this.isHelpAllowedForFriend(gid, enter)) {
         await this.guard.waitAction();
         const beforeExp = Number(this.client.userInfo?.exp || 0);
         const waterReply = await this.client
@@ -247,7 +289,7 @@ export class FriendActions {
           helpCount += waterIds.length;
         }
       }
-      if (farmIds.length > 0 && this.isHelpAllowed()) {
+      if (farmIds.length > 0 && this.isHelpAllowedForFriend(gid, enter)) {
         await this.guard.waitAction();
         const beforeExp = Number(this.client.userInfo?.exp || 0);
         const farmReply = await this.client
