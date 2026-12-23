@@ -266,17 +266,13 @@ export class RanchActions {
   }
 
   async runRoutine(force = false, opts = {}) {
-    if (!this.isUnlocked()) return;
+    if (!this.isUnlocked() || !CONFIG.farm.autoRanch) return;
     const now = Date.now();
     const checkMs = Math.max(1, Number(CONFIG.farm.ranchCheckMinutes || 5)) * 60 * 1000;
     const resuming = this.yielded;
     const shouldRunOwn =
-      CONFIG.farm.autoRanch &&
-      (resuming || force || now >= this.nextActionAtMs || now - this.lastRunAt >= checkMs);
-    const shouldStealFriends =
-      CONFIG.farm.stealFriendRanch &&
-      (resuming || force || now - this.lastFriendRanchAt >= checkMs);
-    if (!shouldRunOwn && !shouldStealFriends) return;
+      resuming || force || now >= this.nextActionAtMs || now - this.lastRunAt >= checkMs;
+    if (!shouldRunOwn) return;
 
     if (!resuming) {
       this.completedPhases.clear();
@@ -298,25 +294,10 @@ export class RanchActions {
       const sceneReply = await this.client.switchScene(2);
       entered = true;
 
-      if (shouldRunOwn && !this.completedPhases.has('own_done')) {
-        this.lastRunAt = now;
-        const ownOps = await this.runOwnRanch(sceneReply, shouldYield);
-        if (ownOps > 0) this.lastCycleChanged = true;
-        if (this.yielded) return;
-        this.completedPhases.add('own_done');
-      }
-
-      if (shouldStealFriends && !this.completedPhases.has('friends_done')) {
-        if (this.completedPhases.has('own_done') && shouldYield()) {
-          this.yielded = true;
-          return;
-        }
-        this.lastFriendRanchAt = now;
-        const friendChanged = await this.stealFriendsRanch(shouldYield);
-        if (friendChanged) this.lastCycleChanged = true;
-        if (this.yielded) return;
-        this.completedPhases.add('friends_done');
-      }
+      this.lastRunAt = now;
+      const ownOps = await this.runOwnRanch(sceneReply, shouldYield);
+      if (ownOps > 0) this.lastCycleChanged = true;
+      if (this.yielded) return;
 
       this.completedPhases.clear();
     } catch (e) {
@@ -329,6 +310,35 @@ export class RanchActions {
         });
       }
     }
+  }
+
+  async runFriendRanchRoutine(force = false, opts = {}) {
+    if (!this.isUnlocked() || !CONFIG.farm.stealFriendRanch) return false;
+    const now = Date.now();
+    const checkMs = Math.max(1, Number(CONFIG.farm.ranchCheckMinutes || 5)) * 60 * 1000;
+    if (!force && now - this.lastFriendRanchAt < checkMs) return false;
+
+    // 好友牧场独立执行，不再受 5 秒硬时间片截断，仅在自家农田到达成熟/催熟时间点时让路
+    const farmDeadline = Number(opts?.farmDeadline || 0);
+    const shouldYield = () => farmDeadline > 0 && Date.now() >= farmDeadline;
+
+    let entered = false;
+    let changed = false;
+    try {
+      await this.client.switchScene(2);
+      entered = true;
+      this.lastFriendRanchAt = now;
+      changed = await this.stealFriendsRanch(shouldYield);
+    } catch (e) {
+      this.log(`[好友牧场] 巡查异常: ${e.message}`, 'WARN');
+    } finally {
+      if (entered && this.client.isConnected()) {
+        await this.client.switchScene(1).catch((e) => {
+          this.log(`[好友牧场] 切回农场场景失败: ${e.message}`, 'WARN');
+        });
+      }
+    }
+    return changed;
   }
 
   async runOwnRanch(sceneReply, shouldYield = () => false) {
@@ -1507,10 +1517,11 @@ export class RanchActions {
     const rotated = [...eligible.slice(start), ...eligible.slice(0, start)];
 
     const hasStatusSummary = rotated.some((f) => Boolean(f.big_farm_status));
+    const canStealFriend = (f) =>
+      Boolean(f.big_farm_status?.can_steal || Number(f.big_farm_status?.steal_lot_count || 0) > 0);
     const isActionable = (f) =>
       Boolean(
-        f.big_farm_status?.can_steal ||
-          Number(f.big_farm_status?.steal_lot_count || 0) > 0 ||
+        canStealFriend(f) ||
           f.big_farm_status?.can_midwife ||
           Number(f.big_farm_status?.midwife_count || 0) > 0 ||
           f.big_farm_status?.can_help ||
@@ -1518,15 +1529,12 @@ export class RanchActions {
       );
 
     const maxPerRound = Math.max(1, Number(CONFIG.farm.friendRanchMaxPerRound || 8));
+    // 纯摘要精准筛选：仅进门有可偷/可助产/可清理的好友，可偷排最前，不再塞无状态好友空跑凑数
     let batch;
     if (hasStatusSummary) {
       const actionable = rotated.filter(isActionable);
-      if (!this.isDoneToday('ranch_stroke_exhausted') && actionable.length < maxPerRound) {
-        const rest = rotated.filter((f) => !isActionable(f));
-        batch = [...actionable, ...rest].slice(0, maxPerRound);
-      } else {
-        batch = actionable.slice(0, maxPerRound);
-      }
+      actionable.sort((a, b) => (canStealFriend(b) ? 1 : 0) - (canStealFriend(a) ? 1 : 0));
+      batch = actionable.slice(0, maxPerRound);
     } else {
       batch = rotated.slice(0, maxPerRound);
     }
@@ -1535,7 +1543,6 @@ export class RanchActions {
     const summary = { visited: 0, stolen: 0, cleaned: 0, produced: 0, stroked: 0 };
     for (const f of batch) {
       if (summary.visited > 0 && shouldYield()) {
-        this.yielded = true;
         break;
       }
       const gid = Number(f.gid);

@@ -39,6 +39,7 @@ export class FarmScheduler {
     this.nextFarmMatureAt = Infinity;
     this.nextRanchAt = 0;
     this.nextFriendAt = 0;
+    this.nextFriendRanchAt = 0;
     this.nextDailyAt = 0;
     this.initialRunDone = false;
     this.lastFarmDoneAt = 0;
@@ -190,6 +191,7 @@ export class FarmScheduler {
     this.nextFarmMatureAt = Infinity;
     this.nextRanchAt = 0;
     this.nextFriendAt = 0;
+    this.nextFriendRanchAt = 0;
     this.nextDailyAt = 0;
   }
 
@@ -207,6 +209,7 @@ export class FarmScheduler {
         farm: Number.isFinite(this.nextFarmAt) && this.nextFarmAt > 0 ? this.nextFarmAt : 0,
         ranch: Number.isFinite(this.nextRanchAt) && this.nextRanchAt > 0 ? this.nextRanchAt : 0,
         friend: Number.isFinite(this.nextFriendAt) && this.nextFriendAt > 0 ? this.nextFriendAt : 0,
+        friendRanch: Number.isFinite(this.nextFriendRanchAt) && this.nextFriendRanchAt > 0 ? this.nextFriendRanchAt : 0,
       },
       lastRunAt: this.lastRunAt,
       lastLandCount: this.lastLandCount,
@@ -532,15 +535,18 @@ export class FarmScheduler {
       Number.isFinite(this.nextFarmMatureAt) &&
       this.nextFarmAt < this.nextFarmMatureAt &&
       this.nextFarmMatureAt - this.nextFarmAt <= smartSec * 1000 + 15_000;
-    const farmIsMature = Number.isFinite(this.nextFarmMatureAt) && this.nextFarmAt <= this.nextFarmMatureAt + 15_000;
+    const farmIsMature =
+      Number.isFinite(this.nextFarmMatureAt) &&
+      Math.abs(this.nextFarmAt - this.nextFarmMatureAt) <= 20_000;
     candidates.push({
       at: this.nextFarmAt || now + 90_000,
       reason: farmIsSmart ? '农田催熟' : farmIsMature ? '农田成熟' : '农田巡查',
     });
 
-    if (this.ranch.isUnlocked() && (CONFIG.farm.autoRanch || CONFIG.farm.stealFriendRanch)) {
+    if (this.ranch.isUnlocked() && CONFIG.farm.autoRanch) {
       const ranchIsMature =
-        Number.isFinite(this.ranch.nextActionAtMs) && this.nextRanchAt <= this.ranch.nextActionAtMs + 15_000;
+        Number.isFinite(this.ranch.nextActionAtMs) &&
+        Math.abs(this.nextRanchAt - this.ranch.nextActionAtMs) <= 20_000;
       const ranchReason = this.ranch.yielded
         ? '牧场续跑'
         : ranchIsMature
@@ -557,7 +563,14 @@ export class FarmScheduler {
     if (CONFIG.farm.autoAcceptFriends || CONFIG.farm.helpFriends || CONFIG.farm.stealFriends) {
       candidates.push({
         at: this.nextFriendAt || now + 120_000,
-        reason: '好友巡查',
+        reason: '好友农场',
+      });
+    }
+
+    if (this.ranch.isUnlocked() && CONFIG.farm.stealFriendRanch) {
+      candidates.push({
+        at: this.nextFriendRanchAt || now + 300_000,
+        reason: '好友牧场',
       });
     }
 
@@ -634,22 +647,8 @@ export class FarmScheduler {
         this.nextFarmAt = Math.min(pollAt, matureAt, smartAt);
       }
 
-      // 2. 日常 / 活动 / 宠物 / 旅行（各子模块自带每日或 10~30 分钟冷却，15 分钟统一巡检一次）
-      if (isNight || now >= this.nextDailyAt) {
-        if (ranAnyCategory) await this.guard.waitCategoryGap();
-        await this.daily.runRoutine();
-        await this.guard.waitCategoryGap();
-        await this.qingmei.runRoutine();
-        await this.guard.waitCategoryGap();
-        await this.pets.runRoutine();
-        await this.guard.waitCategoryGap();
-        await this.travel.runRoutine();
-        ranAnyCategory = true;
-        this.nextDailyAt = Date.now() + 15 * 60 * 1000;
-      }
-
-      // 3. 牧场（对齐源站 ranch/automation.ts：5 秒时间片让出 + 20 秒续跑 + 5 分钟常态兜底 + 全阶段精准到期 + 变更后 30 秒快复查）
-      if (this.ranch.isUnlocked() && (CONFIG.farm.autoRanch || CONFIG.farm.stealFriendRanch)) {
+      // 2. 自家牧场（自家农牧场优先处理；仅自家牧场有变动时才触发 30 秒快复查）
+      if (this.ranch.isUnlocked() && CONFIG.farm.autoRanch) {
         if (isNight || now >= this.nextRanchAt) {
           if (ranAnyCategory) await this.guard.waitCategoryGap();
           await this.ranch.runRoutine(true, { farmDeadline: isNight ? 0 : this.nextFarmAt });
@@ -673,7 +672,21 @@ export class FarmScheduler {
         this.nextRanchAt = Infinity;
       }
 
-      // 4. 好友农场（无服务端推送，按 5~8 分钟独立巡查偷菜/帮扶）
+      // 3. 日常 / 活动 / 宠物 / 旅行（各子模块自带每日或 10~30 分钟冷却，15 分钟统一巡检一次）
+      if (isNight || now >= this.nextDailyAt) {
+        if (ranAnyCategory) await this.guard.waitCategoryGap();
+        await this.daily.runRoutine();
+        await this.guard.waitCategoryGap();
+        await this.qingmei.runRoutine();
+        await this.guard.waitCategoryGap();
+        await this.pets.runRoutine();
+        await this.guard.waitCategoryGap();
+        await this.travel.runRoutine();
+        ranAnyCategory = true;
+        this.nextDailyAt = Date.now() + 15 * 60 * 1000;
+      }
+
+      // 4. 好友农场（纯摘要精准筛选，单轮最多 8 家，5~8 分钟独立轮询）
       if (CONFIG.farm.autoAcceptFriends || CONFIG.farm.helpFriends || CONFIG.farm.stealFriends) {
         if (isNight || now >= this.nextFriendAt) {
           if (ranAnyCategory) await this.guard.waitCategoryGap();
@@ -688,6 +701,19 @@ export class FarmScheduler {
         this.nextFriendAt = Infinity;
       }
 
+      // 5. 好友牧场（独立轮询，纯摘要精准筛选最多 8 家，仅在农田到达成熟/催熟时间点时让路）
+      if (this.ranch.isUnlocked() && CONFIG.farm.stealFriendRanch) {
+        if (isNight || now >= this.nextFriendRanchAt) {
+          if (ranAnyCategory) await this.guard.waitCategoryGap();
+          await this.ranch.runFriendRanchRoutine(true, { farmDeadline: isNight ? 0 : this.nextFarmAt });
+          ranAnyCategory = true;
+          const checkMinutes = Math.max(1, Number(CONFIG.farm.ranchCheckMinutes || 5));
+          this.nextFriendRanchAt = Date.now() + checkMinutes * 60_000 + randBetween(0, 30_000);
+        }
+      } else {
+        this.nextFriendRanchAt = Infinity;
+      }
+
       this.guard.recordSuccess();
       this.lastRunAt = Date.now();
 
@@ -700,6 +726,7 @@ export class FarmScheduler {
         this.nextFarmAt = nextNightWakeAt;
         if (Number.isFinite(this.nextRanchAt)) this.nextRanchAt = nextNightWakeAt;
         if (Number.isFinite(this.nextFriendAt)) this.nextFriendAt = nextNightWakeAt;
+        if (Number.isFinite(this.nextFriendRanchAt)) this.nextFriendRanchAt = nextNightWakeAt;
         this.nextDailyAt = nextNightWakeAt;
       } else {
         ({ waitMs, reason } = this.pickNextDaytimeWake(Date.now()));
