@@ -5,6 +5,9 @@ import path from 'node:path';
 import { CONFIG } from '../../config.js';
 import { GatewayTokenProvider, TsdkRuntime } from './tsdk.js';
 
+// 对齐源站 request-priority.ts：后台业务请求最小发送间隔 200ms（<= 5 req/s），避免短请求突发触发网关限流/掉线；心跳、登录与 ACE 不受限
+const BACKGROUND_PACING_MS = 200;
+
 export class FarmClient {
   constructor(initialCode = '') {
     this.code = initialCode;
@@ -31,6 +34,7 @@ export class FarmClient {
     this.intentionalClose = false;
     this.serverTimeOffsetMs = 0;
     this.businessTail = Promise.resolve();
+    this.lastBusinessSentMono = 0;
     this.onKickout = null;
     this.onDisconnect = null;
     this.onDogSkillGiftPending = null;
@@ -490,10 +494,17 @@ export class FarmClient {
     if (this.isCriticalMethod(serviceName, methodName)) {
       return this._sendCall(serviceName, methodName, payloadObj, timeoutMs, typeOpts);
     }
-    // 对齐源站 request-priority.ts：普通业务请求单通道串行，绝不与心跳/ACE 争抢或并发打满单条 WS
-    const run = this.businessTail.then(() =>
-      this._sendCall(serviceName, methodName, payloadObj, timeoutMs, typeOpts)
-    );
+    // 对齐源站 request-priority.ts + network.ts：普通业务请求单通道串行且至少间隔 200ms，绝不与心跳/ACE 争抢或突发打满单条 WS
+    const run = this.businessTail.then(async () => {
+      if (this.lastBusinessSentMono > 0) {
+        const waitMs = Math.ceil(this.lastBusinessSentMono + BACKGROUND_PACING_MS - performance.now());
+        if (waitMs > 0) {
+          await new Promise((r) => setTimeout(r, waitMs));
+        }
+      }
+      this.lastBusinessSentMono = performance.now();
+      return this._sendCall(serviceName, methodName, payloadObj, timeoutMs, typeOpts);
+    });
     this.businessTail = run.then(() => {}, () => {});
     return run;
   }
@@ -800,6 +811,7 @@ export class FarmClient {
     this.stopStallProbe();
     this.stopAceRuntime();
     this.businessTail = Promise.resolve();
+    this.lastBusinessSentMono = 0;
     this.tokens.clear();
     if (this.tsdk) {
       this.tsdk.destroy();
