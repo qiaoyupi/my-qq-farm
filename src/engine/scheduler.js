@@ -87,13 +87,17 @@ export class FarmScheduler {
       this.notify(`【QQ农场断线】连接已断开，请重新抓包或等待 CodeHelper 同步新 code。原因: ${detail}`).catch(() => {});
     };
 
-    // 对齐源站 worker.ts：收到服务端 PendingGiftCountNotify 推送后立即领取同气连枝礼包
+    // 对齐源站 worker.ts：收到服务端 PendingGiftCountNotify 推送后随机延迟 0.8~1.5 秒领取同气连枝礼包
     this.client.onDogSkillGiftPending = (count) => {
       if (!this.running || this.paused || this.guard.circuitOpen || !CONFIG.farm.autoPetCare) return;
-      this.pets.claimPendingSkillGifts(count, '服务端推送').catch(() => {});
+      const delayMs = randBetween(800, 1500);
+      setTimeout(() => {
+        if (!this.running || this.paused || this.guard.circuitOpen || !this.client.isConnected()) return;
+        this.pets.claimPendingSkillGifts(count, '服务端推送').catch(() => {});
+      }, delayMs);
     };
 
-    // 对齐源站 farm/scheduler.ts：收到自家土地变更推送时即时唤醒农田检查（忽略自身刚操作完的回声推送）
+    // 对齐源站 farm/scheduler.ts：收到自家土地变更推送时延迟唤醒农田检查（忽略自身刚操作完的回声推送）
     this.client.onLandsChanged = (lands) => {
       this.handlePushWake('farm', `土地变化(${lands.length}块)`);
     };
@@ -129,7 +133,11 @@ export class FarmScheduler {
     };
     this.client.onFriendApplicationReceived = () => {
       if (!this.running || this.paused || this.guard.circuitOpen || !CONFIG.farm.autoAcceptFriends) return;
-      this.friends.acceptApplications().catch((e) => this.log(`实时同意好友申请失败: ${e.message}`, 'WARN'));
+      const delayMs = randBetween(800, 1500);
+      setTimeout(() => {
+        if (!this.running || this.paused || this.guard.circuitOpen || !this.client.isConnected()) return;
+        this.friends.acceptApplications().catch((e) => this.log(`实时同意好友申请失败: ${e.message}`, 'WARN'));
+      }, delayMs);
     };
     this.client.onGlobalSceneUnlocked = (sceneIds) => {
       if (sceneIds.includes(2) && CONFIG.farm.autoRanch) {
@@ -160,24 +168,27 @@ export class FarmScheduler {
     if (!this.running || this.paused || this.guard.circuitOpen || this.state !== 'SLEEPING') return;
     if (this.guard.isNightWindow()) return;
     const now = Date.now();
-    // 过滤自身刚完成操作后 3 秒内服务端回推的同批变更，并做 2 秒防抖
+    // 过滤自身刚完成操作后 3 秒内服务端回推的同批变更，并做 2.5 秒防抖
     if (target === 'farm' && now - this.lastFarmDoneAt < 3000) return;
     if (target === 'ranch' && now - this.lastRanchDoneAt < 3000) return;
-    if (now - this.lastPushWakeAt < 2000) return;
+    if (now - this.lastPushWakeAt < 2500) return;
     this.lastPushWakeAt = now;
 
     if (target === 'farm') {
+      const delayMs = randBetween(700, 1000);
       this.nextFarmAt = now;
-      this.log(`[农田] 收到服务端推送：${desc}，立即唤醒检查`);
-      this.scheduleNext(500, '土地推送');
+      this.log(`[农田] 收到服务端推送：${desc}，${(delayMs / 1000).toFixed(1)} 秒后唤醒检查`);
+      this.scheduleNext(delayMs, '土地推送');
     } else if (target === 'ranch') {
+      const delayMs = randBetween(1000, 1600);
       this.nextRanchAt = now;
-      this.log(`[牧场] 收到服务端推送：${desc}，立即唤醒检查`);
-      this.scheduleNext(800, '牧场推送');
+      this.log(`[牧场] 收到服务端推送：${desc}，${(delayMs / 1000).toFixed(1)} 秒后唤醒检查`);
+      this.scheduleNext(delayMs, '牧场推送');
     } else if (target === 'daily') {
+      const delayMs = randBetween(1000, 1600);
       this.nextDailyAt = now;
-      this.log(`[日常] 收到服务端推送：${desc}，立即唤醒检查`);
-      this.scheduleNext(800, '日常推送');
+      this.log(`[日常] 收到服务端推送：${desc}，${(delayMs / 1000).toFixed(1)} 秒后唤醒检查`);
+      this.scheduleNext(delayMs, '日常推送');
     }
   }
 
