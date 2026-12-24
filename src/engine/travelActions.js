@@ -625,10 +625,12 @@ export class TravelActions {
           name: f.name || id,
           level: num(f.level),
           rarity: num(f.rarity),
+          placeMax: Math.max(1, num(f.place_max || 1)),
           unlocked: entry ? num(entry.unlocked) === 1 : false,
           owned: stockMap.get(id) || 0,
           goodsId: num(f.shop?.goods_id || entry?.entry_id || 0),
           currencyId: str(f.shop?.currency_id || ''),
+          oneBuyCount: Math.max(1, num(f.shop?.one_buy_count || 99)),
         };
       })
       .filter((f) => f.unlocked)
@@ -709,45 +711,68 @@ export class TravelActions {
       return;
     }
 
-    // 2. 选食物（没库存且允许金币购买时买 1 份）
+    // 2. 选食物（按配置份数投入，上限受 placeMax 约束；金币食物库存不足时按差额补买）
     let food = this.pickFood(data, catalog);
     if (!food) {
       await restoreGuardDog();
       return;
     }
 
-    if (food.owned <= 0) {
-      if (!CONFIG.farm.travelBuyFoodGold || !food.goodsId || food.currencyId !== '1001') {
-        await restoreGuardDog();
-        return;
-      }
-      await this.guard.waitAction();
-      try {
-        await this.client.call(
-          TRAVEL_SVC,
-          'BuyGoods',
-          { goods_id: food.goodsId, num: 1 },
-          10000,
-          {
-            reqType: 'gamepb.shoppb.BuyGoodsRequest',
-            respType: 'gamepb.shoppb.BuyGoodsReply',
-            tolerantDecode: true,
+    const desiredCount = Math.max(1, Math.floor(num(CONFIG.farm.travelFoodCount) || 1));
+    const targetCount = Math.min(desiredCount, food.placeMax || 9);
+    let availableOwned = food.owned;
+
+    if (availableOwned < targetCount) {
+      if (CONFIG.farm.travelBuyFoodGold && food.goodsId > 0 && food.currencyId === '1001') {
+        const needBuy = Math.min(targetCount - availableOwned, food.oneBuyCount || 99);
+        if (needBuy > 0) {
+          await this.guard.waitAction();
+          try {
+            await this.client.call(
+              TRAVEL_SVC,
+              'BuyGoods',
+              { goods_id: food.goodsId, num: needBuy },
+              10000,
+              {
+                reqType: 'gamepb.shoppb.BuyGoodsRequest',
+                respType: 'gamepb.shoppb.BuyGoodsReply',
+                tolerantDecode: true,
+              }
+            );
+            summary.bought += needBuy;
+            await this.guard.waitAction();
+            const refreshed = await this.fetchTravelInfo();
+            if (refreshed) {
+              data = refreshed;
+              const freshStock = (data?.remaining || []).find((r) => str(r.id) === food.id);
+              availableOwned = freshStock ? num(freshStock.count) : availableOwned + needBuy;
+            } else {
+              availableOwned += needBuy;
+            }
+          } catch (e) {
+            this.log(`[宠物旅行] 购买行囊食物失败: ${e.message}`, 'WARN');
+            if (availableOwned <= 0) {
+              await restoreGuardDog();
+              return;
+            }
           }
-        );
-        summary.bought++;
-        await this.guard.waitAction();
-        data = (await this.fetchTravelInfo()) || data;
-      } catch (e) {
-        this.log(`[宠物旅行] 购买行囊食物失败: ${e.message}`, 'WARN');
+        }
+      } else if (availableOwned <= 0) {
         await restoreGuardDog();
         return;
       }
     }
 
+    const sendCount = Math.min(targetCount, availableOwned);
+    if (sendCount <= 0) {
+      await restoreGuardDog();
+      return;
+    }
+
     // 3. 选玩具并出发（撞 1049003 时自动补领结算重发一次）
     const toy = this.pickToy(data, catalog);
     const payload = {
-      food: { id: num(food.id), count: 1 },
+      food: { id: num(food.id), count: sendCount },
       dog_id: num(chosenDog.id),
       companion_uid: 0,
       companion_flag: 0,
@@ -760,7 +785,7 @@ export class TravelActions {
       await this.client.call(TRAVEL_SVC, 'PlaceItem', payload);
       summary.trip++;
       this.log(
-        `[宠物旅行] 已出发: ${chosenDog.name} 带「${food.name}」${toy ? ` + 「${toy.name}」` : ''}`
+        `[宠物旅行] 已出发: ${chosenDog.name} 带「${food.name}」×${sendCount}${toy ? ` + 「${toy.name}」` : ''}`
       );
     } catch (e) {
       if (/1049003/.test(e.message)) {
@@ -772,7 +797,7 @@ export class TravelActions {
             .call(TRAVEL_SVC, 'PlaceItem', payload)
             .then(() => {
               summary.trip++;
-              this.log(`[宠物旅行] 补领结算后已出发: ${chosenDog.name} 带「${food.name}」`);
+              this.log(`[宠物旅行] 补领结算后已出发: ${chosenDog.name} 带「${food.name}」×${sendCount}`);
             })
             .catch((e2) => {
               this.log(`[宠物旅行] 补领结算后出发仍失败: ${e2.message}`, 'WARN');

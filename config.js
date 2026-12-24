@@ -56,8 +56,9 @@ export const CONFIG = {
     autoBuyDogFood: true,         // 背包没狗粮时自动用金币购买
     petTargetDays: 3,             // 宠物看护低于该天数时自动补狗粮
     autoPetTravel: true,          // 自动宠物旅行 + 川蜀纪行（领信/结算/战令/明信片/自动出游）
+    travelFoodCount: 3,           // 宠物旅行单次投入食物份数（每份基础 4 小时，3 份约 12 小时，自动按食物上限封顶）
     travelGuardSwap: true,        // 出游时允许临时收回守护犬，出发后自动派另一只接替看护
-    travelBuyFoodGold: true,      // 行囊食物缺货时允许用金币自动购买 1 份（绝不花点券/钻石）
+    travelBuyFoodGold: true,      // 行囊食物库存不足时允许用金币自动补买（绝不花点券/钻石）
     travelAutoActivateCollection: true, // 川蜀文创藏品自动激活（仅 0→1 星，不升星）+ 自动领藏品评分奖励
 
     // 好友互动（默认开启：按摘要过滤，单次操作约 1.6 秒拟人间隔；夜间由调度器按类隔离 2~5 分钟）

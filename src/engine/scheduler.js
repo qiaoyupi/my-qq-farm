@@ -576,9 +576,7 @@ export class FarmScheduler {
         ? '牧场续跑'
         : ranchIsMature
           ? '牧场成熟'
-          : this.ranch.lastCycleChanged
-            ? '牧场复查'
-            : '牧场巡查';
+          : '牧场巡查';
       candidates.push({
         at: this.nextRanchAt || now + 60_000,
         reason: ranchReason,
@@ -645,14 +643,12 @@ export class FarmScheduler {
       const beforeLogSeq = this.logSeq;
       let farmOpCount = 0;
       let ranAnyCategory = false;
-      const ranModules = [];
 
       // 1. 自家农田（精准按最早成熟/催熟时间唤醒 + 服务端 LandsNotify/FarmSocialEventsNotify 实时推送 + 15~20m 低频兜底）
       if (isNight || now >= this.nextFarmAt) {
         const { opCount, earliestMatureMs } = await this.runFarmCategory();
         farmOpCount = opCount;
         ranAnyCategory = true;
-        ranModules.push(`农田 ${this.lastLandCount} 块地${opCount > 0 ? `，操作 ${opCount} 次` : ''}`);
         const afterFarm = Date.now();
         this.lastFarmDoneAt = afterFarm;
         const pollAt = afterFarm + randBetween(15 * 60_000, 20 * 60_000);
@@ -673,13 +669,12 @@ export class FarmScheduler {
         this.nextFarmAt = Math.min(pollAt, matureAt, smartAt);
       }
 
-      // 2. 自家牧场（自家农牧场优先处理；仅自家牧场有变动时才触发 30 秒快复查）
+      // 2. 自家牧场（按最早成熟时间 + 服务端推送 + 5 分钟兜底巡查）
       if (this.ranch.isUnlocked() && CONFIG.farm.autoRanch) {
         if (isNight || now >= this.nextRanchAt) {
           if (ranAnyCategory) await this.guard.waitCategoryGap();
-          const ranchOps = (await this.ranch.runRoutine(true, { farmDeadline: isNight ? 0 : this.nextFarmAt })) || 0;
+          await this.ranch.runRoutine(true, { farmDeadline: isNight ? 0 : this.nextFarmAt });
           ranAnyCategory = true;
-          ranModules.push(ranchOps > 0 ? `牧场 ${ranchOps} 次` : '牧场');
           const afterRanch = Date.now();
           this.lastRanchDoneAt = afterRanch;
           if (this.ranch.yielded) {
@@ -691,8 +686,7 @@ export class FarmScheduler {
             const matureAt = Number.isFinite(this.ranch.nextActionAtMs)
               ? Math.max(afterRanch + 20_000, this.ranch.nextActionAtMs + randBetween(3_000, 10_000))
               : Infinity;
-            const quickRecheckAt = this.ranch.lastCycleChanged ? afterRanch + 30_000 : Infinity;
-            this.nextRanchAt = Math.max(afterRanch + 20_000, Math.min(pollAt, matureAt, quickRecheckAt));
+            this.nextRanchAt = Math.max(afterRanch + 20_000, Math.min(pollAt, matureAt));
           }
         }
       } else {
@@ -710,7 +704,6 @@ export class FarmScheduler {
         await this.guard.waitCategoryGap();
         await this.travel.runRoutine();
         ranAnyCategory = true;
-        ranModules.push('日常/活动');
         this.nextDailyAt = Date.now() + 15 * 60 * 1000;
       }
 
@@ -723,7 +716,6 @@ export class FarmScheduler {
             await this.daily.sellAllFruits().catch((e) => this.log(`偷菜后出售失败: ${e.message}`, 'WARN'));
           }
           ranAnyCategory = true;
-          ranModules.push('好友农场');
           this.nextFriendAt = Date.now() + randBetween(5 * 60_000, 8 * 60_000);
         }
       } else {
@@ -736,7 +728,6 @@ export class FarmScheduler {
           if (ranAnyCategory) await this.guard.waitCategoryGap();
           await this.ranch.runFriendRanchRoutine(true, { farmDeadline: isNight ? 0 : this.nextFarmAt });
           ranAnyCategory = true;
-          ranModules.push('好友牧场');
           const checkMinutes = Math.max(1, Number(CONFIG.farm.ranchCheckMinutes || 5));
           this.nextFriendRanchAt = Date.now() + checkMinutes * 60_000 + randBetween(0, 30_000);
         }
@@ -768,7 +759,7 @@ export class FarmScheduler {
       if (!this.initialRunDone || isNight || farmOpCount > 0 || this.logSeq > beforeLogSeq) {
         this.initialRunDone = true;
         this.log(
-          `${isNight ? '[夜间低频] ' : ''}本轮巡查完成（${ranModules.join('、') || '无模块'}），下次唤醒: ${wakeTimeStr}（${reason}）`
+          `${isNight ? '[夜间低频] ' : ''}本轮巡查完成，下次唤醒: ${wakeTimeStr}（${reason}）`
         );
       }
       this.scheduleNext(waitMs, reason);
