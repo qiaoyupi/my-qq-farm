@@ -222,7 +222,6 @@ export class FarmClient {
         this.connectedAt = now;
         this.lastInboundAt = now;
         this.lastHeartbeatAt = now;
-        console.log('[WS] 连接建立成功');
         settled = true;
         resolve();
       });
@@ -310,7 +309,7 @@ export class FarmClient {
     }
 
     console.log(
-      `[WS] PlayerLogin 成功: ${this.userInfo.name || '未知'} (GID=${this.gid}, Lv.${this.userInfo.level}, 金币=${this.userInfo.gold})`
+      `[Main] 登录成功: ${this.userInfo.name || '未知'} (Lv.${this.userInfo.level}, 金币=${this.userInfo.gold})`
     );
 
     if (this.openId) {
@@ -327,8 +326,7 @@ export class FarmClient {
     this.startAceRuntime();
     this.startHeartbeat();
     await this.fetchUserSettings();
-    const sceneReply = await this.switchScene(1);
-    console.log(`[WS] PlayerSceneLogin 成功: 场景=${sceneReply?.global_scene_id || 1}`);
+    await this.switchScene(1);
   }
 
   async switchScene(globalSceneId = 1) {

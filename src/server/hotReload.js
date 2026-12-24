@@ -260,7 +260,7 @@ export function startHotReloadServer(scheduler) {
   server.listen(CONFIG.hotReloadPort, CONFIG.hotReloadHost, () => {
     const port = CONFIG.hotReloadPort;
     const host = CONFIG.hotReloadHost;
-    console.log(`[HotReload] 热更新与 CodeHelper 接口已监听: ${host}:${port}`);
+    console.log(`[Main] 服务已启动，热更新监听 ${host}:${port}`);
     if (host === '0.0.0.0' || host === '::') {
       const nets = os.networkInterfaces();
       for (const infos of Object.values(nets)) {

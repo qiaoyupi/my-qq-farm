@@ -313,7 +313,6 @@ export class TsdkRuntime {
       }
 
       this.ready = true;
-      console.log(`[TSDK] 初始化成功: ${TSDK_VERSION} (qq)`);
     })().catch((err) => {
       this.ready = false;
       this.exports = null;

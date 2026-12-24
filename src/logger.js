@@ -213,35 +213,6 @@ export function writeLog(msg, level = 'INFO') {
   }
 }
 
-export function printBanner(info = {}) {
-  const colorOn = useColor();
-  const title = info.title || 'QQ 经典农场 · 轻量化自动挂机';
-  const details = info.details || [];
-  const width = Math.max(
-    displayWidth(title) + 4,
-    ...details.map((line) => displayWidth(line) + 4),
-    48
-  );
-  const top = `╭${'─'.repeat(width)}╮`;
-  const mid = `├${'─'.repeat(width)}┤`;
-  const bot = `╰${'─'.repeat(width)}╯`;
-
-  const row = (text, style = '') => {
-    const inner = `  ${padDisplay(text, width - 2)}`;
-    if (!colorOn) return `│${inner}│`;
-    return `${ANSI.gray}│${ANSI.reset}${style}${inner}${ANSI.reset}${ANSI.gray}│${ANSI.reset}`;
-  };
-
-  const out = [
-    colorOn ? `${ANSI.gray}${top}${ANSI.reset}` : top,
-    row(title, `${ANSI.bold}${ANSI.brightGreen}`),
-    ...(details.length ? [colorOn ? `${ANSI.gray}${mid}${ANSI.reset}` : mid] : []),
-    ...details.map((line) => row(line, ANSI.white)),
-    colorOn ? `${ANSI.gray}${bot}${ANSI.reset}` : bot,
-  ].join('\n');
-
-  rawConsole.log(out);
-}
 
 export function installLogger() {
   if (installed) return;

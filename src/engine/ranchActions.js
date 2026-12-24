@@ -29,9 +29,10 @@ const RANCH_SHARE_ID = 102;
 const RANCH_SHARE_DOC_ID = 2101;
 const DECOR_LIMIT = 3;
 const RANCH_MARKET_SHOP_ID = 7;
-const POOP_ITEM_ID = 7002; // 牧场粑粑（仅用于在集市兑换有机化肥）
+const POOP_ITEM_ID = 7002; // 牧场粑粑（集市兑换有机化肥）
 const SHINE_GIFT_ITEM_ID = 300001; // 闪耀礼包
-const PINE_CONE_ITEM_ID = 1008; // 松果（全部保留给动物培育所，绝不卖出、绝不在集市花掉）
+const PINE_CONE_ITEM_ID = 1008; // 松果（优先动物培育所，余量可在集市兑牧场金券 1007，绝不直接卖出）
+const RANCH_VOUCHER_ITEM_ID = 1007; // 牧场金券
 const POOP_EXCHANGE_REWARDS = [80012, 80011]; // 优先 4 小时有机化肥，其次 1 小时有机化肥
 
 const NORMAL_CAN_SECS = new Map([
@@ -495,10 +496,15 @@ export class RanchActions {
         }
       }
       if (CONFIG.farm.autoRanchLab && activeBag) {
-        ops += await this.runAnimalLab(facilities, activeBag);
+        const labOps = await this.runAnimalLab(facilities, activeBag);
+        if (labOps > 0) {
+          ops += labOps;
+          const freshBag = await fetchRanchBag();
+          if (freshBag) activeBag = freshBag;
+        }
       }
       if (activeBag) {
-        ops += await this.exchangePoopInMarket(activeBag);
+        ops += await this.exchangeInRanchMarket(activeBag);
       }
       this.completedPhases.add('sell_lab_market');
       phasesRan += 1;
@@ -1188,9 +1194,12 @@ export class RanchActions {
     return ops;
   }
 
-  async exchangePoopInMarket(bag) {
+  async exchangeInRanchMarket(bag) {
     let poop = getBagItemCount(bag, POOP_ITEM_ID);
-    if (poop < 3) return 0;
+    let pineCones = getBagItemCount(bag, PINE_CONE_ITEM_ID);
+    const wantPoop = poop >= 3;
+    const wantPineCone = Boolean(CONFIG.farm.autoRanchPineConeToVoucher) && pineCones >= 1;
+    if (!wantPoop && !wantPineCone) return 0;
 
     let ops = 0;
     try {
@@ -1211,73 +1220,125 @@ export class RanchActions {
       const periodDay = Number(market.period_day || 0);
       const roundIndex = Number(market.round_index || 0);
 
-      const candidates = (market.goods || [])
-        .map((card) => {
-          const costItemId = Number(card.cost_item_id || 0);
-          const rewardItemId = Number(card.item_id || 0);
-          const inDiscount =
-            Number(card.discount_start_time || 0) > 0 &&
-            Number(card.discount_start_time) <= nowSec &&
-            nowSec < Number(card.discount_end_time || 0);
-          const unitPrice = Number(inDiscount ? card.discount_price : card.cost_count) || 0;
-          const limit = Number(card.limit_count || 0);
-          const used = Number(card.limit_used || 0);
-          const remaining = limit > 0 ? Math.max(0, limit - used) : Infinity;
-          const condsOk = (card.buy_conds || []).every(
-            (c) => c?.type !== '最低等级' || !/^\d+$/.test(String(c.params || '')) || ranchLevel >= Number(c.params)
-          );
-          return {
-            goodsId: Number(card.goods_id || 0),
-            costItemId,
-            rewardItemId,
-            rewardCount: Number(card.item_count || 1),
-            unitPrice,
-            remaining,
-            condsOk,
-          };
-        })
-        .filter(
-          (g) =>
-            g.goodsId > 0 &&
-            g.costItemId === POOP_ITEM_ID &&
-            g.unitPrice > 0 &&
-            g.remaining > 0 &&
-            g.condsOk &&
-            POOP_EXCHANGE_REWARDS.includes(g.rewardItemId)
-        )
-        .sort(
-          (a, b) =>
-            POOP_EXCHANGE_REWARDS.indexOf(a.rewardItemId) - POOP_EXCHANGE_REWARDS.indexOf(b.rewardItemId)
+      const parsedGoods = (market.goods || []).map((card) => {
+        const costItemId = Number(card.cost_item_id || 0);
+        const rewardItemId = Number(card.item_id || 0);
+        const inDiscount =
+          Number(card.discount_start_time || 0) > 0 &&
+          Number(card.discount_start_time) <= nowSec &&
+          nowSec < Number(card.discount_end_time || 0);
+        const unitPrice = Number(inDiscount ? card.discount_price : card.cost_count) || 0;
+        const limit = Number(card.limit_count || 0);
+        const used = Number(card.limit_used || 0);
+        const remaining = limit > 0 ? Math.max(0, limit - used) : Infinity;
+        const condsOk = (card.buy_conds || []).every(
+          (c) => c?.type !== '最低等级' || !/^\d+$/.test(String(c.params || '')) || ranchLevel >= Number(c.params)
         );
+        return {
+          goodsId: Number(card.goods_id || 0),
+          costItemId,
+          rewardItemId,
+          rewardCount: Number(card.item_count || 1),
+          unitPrice,
+          remaining,
+          condsOk,
+        };
+      });
 
-      for (const good of candidates) {
-        if (poop < good.unitPrice) continue;
-        const count = Math.min(Math.floor(poop / good.unitPrice), good.remaining);
-        if (count < 1) continue;
-        await this.guard.waitAction();
-        try {
-          await this.client.call(
-            SHOP_SVC,
-            'RotationBuyGoods',
-            {
-              goods_id: good.goodsId,
-              count,
-              period_day: periodDay,
-              round_index: roundIndex,
-            },
-            10000,
-            {
-              reqType: 'gamepb.ranchpb.RotationBuyGoodsRequest',
-              respType: 'gamepb.ranchpb.RotationBuyGoodsReply',
-            }
+      // 1) 粑粑兑换有机化肥
+      if (wantPoop) {
+        const poopCandidates = parsedGoods
+          .filter(
+            (g) =>
+              g.goodsId > 0 &&
+              g.costItemId === POOP_ITEM_ID &&
+              g.unitPrice > 0 &&
+              g.remaining > 0 &&
+              g.condsOk &&
+              POOP_EXCHANGE_REWARDS.includes(g.rewardItemId)
+          )
+          .sort(
+            (a, b) =>
+              POOP_EXCHANGE_REWARDS.indexOf(a.rewardItemId) - POOP_EXCHANGE_REWARDS.indexOf(b.rewardItemId)
           );
-          poop = Math.max(0, poop - good.unitPrice * count);
-          ops += 1;
-          const label = good.rewardItemId === 80012 ? '4小时有机化肥' : '1小时有机化肥';
-          this.log(`[牧场] 集市已用粑粑兑换 ${label} x${count * good.rewardCount}`);
-        } catch (e) {
-          this.log(`[牧场] 集市粑粑兑换跳过: ${e.message}`, 'WARN');
-          break;
+
+        for (const good of poopCandidates) {
+          if (poop < good.unitPrice) continue;
+          const count = Math.min(Math.floor(poop / good.unitPrice), good.remaining);
+          if (count < 1) continue;
+          await this.guard.waitAction();
+          try {
+            await this.client.call(
+              SHOP_SVC,
+              'RotationBuyGoods',
+              {
+                goods_id: good.goodsId,
+                count,
+                period_day: periodDay,
+                round_index: roundIndex,
+              },
+              10000,
+              {
+                reqType: 'gamepb.ranchpb.RotationBuyGoodsRequest',
+                respType: 'gamepb.ranchpb.RotationBuyGoodsReply',
+              }
+            );
+            poop = Math.max(0, poop - good.unitPrice * count);
+            ops += 1;
+            const label = good.rewardItemId === 80012 ? '4小时有机化肥' : '1小时有机化肥';
+            this.log(`[牧场] 集市已用粑粑兑换 ${label} x${count * good.rewardCount}`);
+          } catch (e) {
+            this.log(`[牧场] 集市粑粑兑换跳过: ${e.message}`, 'WARN');
+            break;
+          }
+        }
+      }
+
+      // 2) 松果兑换牧场金券 (1008 -> 1007)
+      if (wantPineCone) {
+        const pineCandidates = parsedGoods
+          .filter(
+            (g) =>
+              g.goodsId > 0 &&
+              g.costItemId === PINE_CONE_ITEM_ID &&
+              g.rewardItemId === RANCH_VOUCHER_ITEM_ID &&
+              g.unitPrice > 0 &&
+              g.remaining > 0 &&
+              g.condsOk
+          )
+          .sort(
+            (a, b) => b.rewardCount / b.unitPrice - a.rewardCount / a.unitPrice || b.rewardCount - a.rewardCount
+          );
+
+        for (const good of pineCandidates) {
+          if (pineCones < good.unitPrice) continue;
+          const count = Math.min(Math.floor(pineCones / good.unitPrice), good.remaining);
+          if (count < 1) continue;
+          await this.guard.waitAction();
+          try {
+            await this.client.call(
+              SHOP_SVC,
+              'RotationBuyGoods',
+              {
+                goods_id: good.goodsId,
+                count,
+                period_day: periodDay,
+                round_index: roundIndex,
+              },
+              10000,
+              {
+                reqType: 'gamepb.ranchpb.RotationBuyGoodsRequest',
+                respType: 'gamepb.ranchpb.RotationBuyGoodsReply',
+              }
+            );
+            const costTotal = good.unitPrice * count;
+            pineCones = Math.max(0, pineCones - costTotal);
+            ops += 1;
+            this.log(`[牧场] 集市已用松果(${costTotal})兑换牧场金券 x${count * good.rewardCount}`);
+          } catch (e) {
+            this.log(`[牧场] 集市松果兑金券跳过: ${e.message}`, 'WARN');
+            break;
+          }
         }
       }
     } catch {

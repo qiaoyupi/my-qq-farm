@@ -1,4 +1,4 @@
-import { installLogger, printBanner } from './src/logger.js';
+import { installLogger } from './src/logger.js';
 installLogger();
 
 import fs from 'node:fs';
@@ -37,13 +37,11 @@ async function checkRefRepoUpdate() {
         () => upstreamHead.slice(0, 7)
       );
       console.warn(
-        `[RefCheck] 参考项目 qq-farm-bot-li 有新代码 (${localHead.slice(0, 7)} -> ${latest})，可执行: git -C qq-farm-bot-li pull --ff-only 或 ./scripts/sync-proto.sh`
+        `[RefCheck] 源站有新提交 (${localHead.slice(0, 7)} -> ${latest})`
       );
-    } else {
-      console.log(`[RefCheck] 参考项目 qq-farm-bot-li 已是最新 (${localHead.slice(0, 7)})`);
     }
-  } catch (e) {
-    console.warn(`[RefCheck] 检查 qq-farm-bot-li 更新跳过: ${e.message}`);
+  } catch {
+    // 离线或拉取超时静默跳过
   }
 }
 
@@ -56,15 +54,6 @@ const scheduler = new FarmScheduler({
   actions,
   guard,
   notify: sendAlert,
-});
-
-const sleepRange = `${String(CONFIG.risk.sleepStartHour).padStart(2, '0')}:00~${String(CONFIG.risk.sleepEndHour).padStart(2, '0')}:00`;
-printBanner({
-  title: 'QQ 经典农场 · 自动挂机服务',
-  details: [
-    `版本: ${CONFIG.clientVersion} (${CONFIG.platform.toUpperCase()})   夜间低频: ${sleepRange}`,
-    `施肥: ${CONFIG.farm.fertilizerMode || 'normal'}   好友牧场每轮: ${CONFIG.farm.friendRanchMaxPerRound || 3} 家   热更新端口: ${CONFIG.hotReloadPort}`,
-  ],
 });
 
 checkRefRepoUpdate();

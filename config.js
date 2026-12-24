@@ -50,6 +50,7 @@ export const CONFIG = {
     autoRanchBreed: true,         // 牧场有空位时自动放养背包幼崽，不足时自动商店买幼崽补养
     autoRanchUpgrade: true,       // 牧场窝/棚/牧草机达到等级且牧场币(1007)足够时自动发起升级（绝不花点券/钻石）
     autoRanchLab: true,           // 动物培育所：26级自动解锁 + 仅用免费松果和金券培育闪耀幼崽（绝不花点券）
+    autoRanchPineConeToVoucher: true, // 牧场集市自动用松果(1008)兑换牧场金券(1007)
     autoRanchSell: true,          // 自动出售牧场产物
     autoPetCare: true,            // 自动宠物看护（领同气连枝礼包 + 自动喂狗粮）
     autoBuyDogFood: true,         // 背包没狗粮时自动用金币购买

@@ -618,7 +618,6 @@ export class FarmScheduler {
       this.nextWakeReason = '';
 
       if (!this.client.isConnected()) {
-        this.log('正在连接农场 WebSocket...');
         await this.client.connect();
       } else if (typeof this.client.isGatewayHealthy === 'function' && !this.client.isGatewayHealthy()) {
         // 对齐源站 worker.ts isGatewayHealthyForBusiness：心跳漏拍或有旧包卡住时让路给心跳/ACE
