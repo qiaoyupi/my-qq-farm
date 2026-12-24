@@ -226,11 +226,7 @@ export class TravelActions {
     if (summary.pass) parts.push(`川蜀战令 ${summary.pass}`);
     if (summary.cards) parts.push(`收赠卡 ${summary.cards}`);
     if (summary.book) parts.push(`图鉴奖励 ${summary.book}`);
-    if (summary.collections) parts.push(`藏品激活 ${summary.collections}`);
-    if (summary.collectionScore) parts.push(`藏品评分 ${summary.collectionScore}`);
     if (summary.bought) parts.push(`买食物 ${summary.bought}`);
-    if (summary.trip) parts.push(`出发 ${summary.trip}`);
-    if (summary.guard) parts.push(`换岗看护 ${summary.guard}`);
 
     if (parts.length > 0) {
       this.log(`[宠物旅行] 完成: ${parts.join('，')}`);

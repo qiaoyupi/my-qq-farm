@@ -209,8 +209,11 @@ export class FriendActions {
       totalSteal += res.stealCount;
     }
 
-    if (totalHelp > 0 || totalSteal > 0) {
-      this.log(`[好友] 巡查 ${visited} 位好友完成: 帮扶 ${totalHelp} 块地，偷菜 ${totalSteal} 块地`);
+    const parts = [];
+    if (totalHelp > 0) parts.push(`帮扶 ${totalHelp} 块地`);
+    if (totalSteal > 0) parts.push(`偷菜 ${totalSteal} 块地`);
+    if (parts.length > 0) {
+      this.log(`[好友] 巡查 ${visited} 位好友完成: ${parts.join('，')}`);
     }
     return { visited, totalHelp, totalSteal };
   }

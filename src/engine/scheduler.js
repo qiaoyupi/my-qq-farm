@@ -298,14 +298,18 @@ export class FarmScheduler {
       for (const l of allLands) {
         if (!l.unlocked && l.couldUnlock) {
           await this.guard.waitAction();
-          await this.actions.unlockLand(l.id).catch(() => {});
-          opCount++;
-          mutated = true;
+          const ok = await this.actions.unlockLand(l.id).then(() => true).catch(() => false);
+          if (ok) {
+            opCount++;
+            mutated = true;
+          }
         } else if (l.unlocked && l.couldUpgrade) {
           await this.guard.waitAction();
-          await this.actions.upgradeLand(l.id).catch(() => {});
-          opCount++;
-          mutated = true;
+          const ok = await this.actions.upgradeLand(l.id).then(() => true).catch(() => false);
+          if (ok) {
+            opCount++;
+            mutated = true;
+          }
         }
       }
     }
@@ -428,11 +432,16 @@ export class FarmScheduler {
       const hasSocialWork = socialEventIds.length > 0 && (weedIds.length > 0 || insectIds.length > 0 || fallbackLandId > 0);
       if (waterIds.length > 0 || weedIds.length > 0 || insectIds.length > 0 || hasSocialWork) {
         await this.guard.waitAction();
-        await this.actions.careBatch(waterIds, weedIds, insectIds, socialEventIds, fallbackLandId).catch((e) => {
-          this.log(`[农田] 批量照料跳过: ${e.message}`, 'WARN');
-        });
-        opCount += Math.max(1, waterIds.length + weedIds.length + insectIds.length);
-        mutated = true;
+        const careOps = await this.actions
+          .careBatch(waterIds, weedIds, insectIds, socialEventIds, fallbackLandId)
+          .catch((e) => {
+            this.log(`[农田] 批量照料跳过: ${e.message}`, 'WARN');
+            return 0;
+          });
+        if (careOps > 0) {
+          opCount += careOps;
+          mutated = true;
+        }
       }
     }
 
@@ -487,22 +496,27 @@ export class FarmScheduler {
               let replantedIds = [];
               if (CONFIG.farm.autoClear && postClass.removable.length > 0) {
                 await this.guard.waitAction();
-                await this.actions.clear(postClass.removable).catch(() => {});
-                opCount += postClass.removable.length;
-                if (CONFIG.farm.autoPlant) {
-                  const replantRes = await this.actions.plantEmptyLands(
-                    postClass.removable,
-                    () => this.guard.waitAction(),
-                    (m, lvl) => this.log(m, lvl)
-                  );
-                  replantedIds = replantRes.plantedIds;
-                  opCount += replantRes.opCount;
+                const cleared = await this.actions.clear(postClass.removable).then(() => true).catch(() => false);
+                if (cleared) {
+                  opCount += postClass.removable.length;
+                  if (CONFIG.farm.autoPlant) {
+                    const replantRes = await this.actions.plantEmptyLands(
+                      postClass.removable,
+                      () => this.guard.waitAction(),
+                      (m, lvl) => this.log(m, lvl)
+                    );
+                    replantedIds = replantRes.plantedIds;
+                    opCount += replantRes.opCount;
+                  }
                 }
               }
               const postNormalTargets = [...new Set([...replantedIds, ...postClass.growing])];
               if (postNormalTargets.length > 0) {
                 await this.guard.waitAction();
-                await this.actions.fertilizeNormalOnly(postNormalTargets).catch(() => {});
+                const fertTypes = await this.actions.fertilizeNormalOnly(postNormalTargets).catch(() => 0);
+                if (fertTypes > 0) {
+                  opCount += postNormalTargets.length * fertTypes;
+                }
               }
               await this.guard.waitAction();
               allLands = await this.actions.fetchLands();
@@ -621,12 +635,14 @@ export class FarmScheduler {
       const beforeLogSeq = this.logSeq;
       let farmOpCount = 0;
       let ranAnyCategory = false;
+      const ranModules = [];
 
       // 1. 自家农田（精准按最早成熟/催熟时间唤醒 + 服务端 LandsNotify/FarmSocialEventsNotify 实时推送 + 15~20m 低频兜底）
       if (isNight || now >= this.nextFarmAt) {
         const { opCount, earliestMatureMs } = await this.runFarmCategory();
         farmOpCount = opCount;
         ranAnyCategory = true;
+        ranModules.push(`农田 ${this.lastLandCount} 块地${opCount > 0 ? `，操作 ${opCount} 次` : ''}`);
         const afterFarm = Date.now();
         this.lastFarmDoneAt = afterFarm;
         const pollAt = afterFarm + randBetween(15 * 60_000, 20 * 60_000);
@@ -651,8 +667,9 @@ export class FarmScheduler {
       if (this.ranch.isUnlocked() && CONFIG.farm.autoRanch) {
         if (isNight || now >= this.nextRanchAt) {
           if (ranAnyCategory) await this.guard.waitCategoryGap();
-          await this.ranch.runRoutine(true, { farmDeadline: isNight ? 0 : this.nextFarmAt });
+          const ranchOps = (await this.ranch.runRoutine(true, { farmDeadline: isNight ? 0 : this.nextFarmAt })) || 0;
           ranAnyCategory = true;
+          ranModules.push(ranchOps > 0 ? `牧场 ${ranchOps} 次` : '牧场');
           const afterRanch = Date.now();
           this.lastRanchDoneAt = afterRanch;
           if (this.ranch.yielded) {
@@ -683,6 +700,7 @@ export class FarmScheduler {
         await this.guard.waitCategoryGap();
         await this.travel.runRoutine();
         ranAnyCategory = true;
+        ranModules.push('日常/活动');
         this.nextDailyAt = Date.now() + 15 * 60 * 1000;
       }
 
@@ -695,6 +713,7 @@ export class FarmScheduler {
             await this.daily.sellAllFruits().catch((e) => this.log(`偷菜后出售失败: ${e.message}`, 'WARN'));
           }
           ranAnyCategory = true;
+          ranModules.push('好友农场');
           this.nextFriendAt = Date.now() + randBetween(5 * 60_000, 8 * 60_000);
         }
       } else {
@@ -707,6 +726,7 @@ export class FarmScheduler {
           if (ranAnyCategory) await this.guard.waitCategoryGap();
           await this.ranch.runFriendRanchRoutine(true, { farmDeadline: isNight ? 0 : this.nextFarmAt });
           ranAnyCategory = true;
+          ranModules.push('好友牧场');
           const checkMinutes = Math.max(1, Number(CONFIG.farm.ranchCheckMinutes || 5));
           this.nextFriendRanchAt = Date.now() + checkMinutes * 60_000 + randBetween(0, 30_000);
         }
@@ -738,7 +758,7 @@ export class FarmScheduler {
       if (!this.initialRunDone || isNight || farmOpCount > 0 || this.logSeq > beforeLogSeq) {
         this.initialRunDone = true;
         this.log(
-          `${isNight ? '[夜间低频] ' : ''}本轮巡查完成（${this.lastLandCount} 块地${farmOpCount > 0 ? `，田间操作 ${farmOpCount} 次` : ''}），下次唤醒: ${wakeTimeStr}（${reason}）`
+          `${isNight ? '[夜间低频] ' : ''}本轮巡查完成（${ranModules.join('、') || '无模块'}），下次唤醒: ${wakeTimeStr}（${reason}）`
         );
       }
       this.scheduleNext(waitMs, reason);

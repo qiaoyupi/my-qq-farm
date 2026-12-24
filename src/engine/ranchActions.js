@@ -290,14 +290,15 @@ export class RanchActions {
     };
 
     let entered = false;
+    let ownOps = 0;
     try {
       const sceneReply = await this.client.switchScene(2);
       entered = true;
 
       this.lastRunAt = now;
-      const ownOps = await this.runOwnRanch(sceneReply, shouldYield);
+      ownOps = await this.runOwnRanch(sceneReply, shouldYield);
       if (ownOps > 0) this.lastCycleChanged = true;
-      if (this.yielded) return;
+      if (this.yielded) return ownOps;
 
       this.completedPhases.clear();
     } catch (e) {
@@ -310,6 +311,7 @@ export class RanchActions {
         });
       }
     }
+    return ownOps;
   }
 
   async runFriendRanchRoutine(force = false, opts = {}) {
@@ -372,14 +374,17 @@ export class RanchActions {
         .map((f) => Number(f.instance_id));
       if (dirtyRanchIds.length > 0) {
         await this.guard.waitAction();
-        await this.client
+        const ok = await this.client
           .call(RANCH_SVC, 'CleanAllRanch', {
             host_gid: this.client.gid || 0,
             ranch_inst_ids: dirtyRanchIds,
           })
-          .catch(() => {});
-        ops += dirtyRanchIds.length;
-        this.log(`[牧场] 已清理 ${dirtyRanchIds.length} 个栏舍污物`);
+          .then(() => true)
+          .catch(() => false);
+        if (ok) {
+          ops += dirtyRanchIds.length;
+          this.log(`[牧场] 已清理 ${dirtyRanchIds.length} 个栏舍污物`);
+        }
       }
 
       const hasHarvestable = facilities.some(
@@ -390,13 +395,17 @@ export class RanchActions {
       );
       if (hasHarvestable) {
         await this.guard.waitAction();
-        await this.client.call(ANIMAL_SVC, 'HarvestRanch', { op: 1 }).catch(() => {});
-        ops += 1;
-        this.log('[牧场] 已执行一键收获');
-
-        const refreshed = await this.client.call(HOMESTEAD_SVC, 'AllCells', {}).catch(() => null);
-        if (refreshed?.facilities) {
-          facilities = refreshed.facilities;
+        const ok = await this.client
+          .call(ANIMAL_SVC, 'HarvestRanch', { op: 1 })
+          .then(() => true)
+          .catch(() => false);
+        if (ok) {
+          ops += 1;
+          this.log('[牧场] 已执行一键收获');
+          const refreshed = await this.client.call(HOMESTEAD_SVC, 'AllCells', {}).catch(() => null);
+          if (refreshed?.facilities) {
+            facilities = refreshed.facilities;
+          }
         }
       }
 
@@ -405,15 +414,18 @@ export class RanchActions {
       );
       if (hasProducible) {
         await this.guard.waitAction();
-        await this.client
+        const ok = await this.client
           .call(ANIMAL_SVC, 'TriggerProduce', {
             host_gid: this.client.gid || 0,
             targets: [],
           })
-          .catch(() => {});
-        ops += 1;
-        this.log('[牧场] 已触发动物生产');
-        facilities = await this.refreshFacilities(facilities);
+          .then(() => true)
+          .catch(() => false);
+        if (ok) {
+          ops += 1;
+          this.log('[牧场] 已触发动物生产');
+          facilities = await this.refreshFacilities(facilities);
+        }
       }
       this.completedPhases.add('clean_harvest');
       phasesRan += 1;
@@ -529,25 +541,33 @@ export class RanchActions {
           );
           if (postFeedHarvestable) {
             await this.guard.waitAction();
-            await this.client.call(ANIMAL_SVC, 'HarvestRanch', { op: 1 }).catch(() => {});
-            ops += 1;
-            this.log('[牧场] 喂罐头后动物已成熟，已立即补收');
-            facilities = await this.refreshFacilities(facilities);
+            const ok = await this.client
+              .call(ANIMAL_SVC, 'HarvestRanch', { op: 1 })
+              .then(() => true)
+              .catch(() => false);
+            if (ok) {
+              ops += 1;
+              this.log('[牧场] 喂罐头后动物已成熟，已立即补收');
+              facilities = await this.refreshFacilities(facilities);
+            }
           }
           const postFeedProducible = facilities.some(
             (f) => f.ranch && (f.ranch.animals || []).some((a) => a.can_deliver)
           );
           if (postFeedProducible) {
             await this.guard.waitAction();
-            await this.client
+            const ok = await this.client
               .call(ANIMAL_SVC, 'TriggerProduce', {
                 host_gid: this.client.gid || 0,
                 targets: [],
               })
-              .catch(() => {});
-            ops += 1;
-            this.log('[牧场] 喂罐头后动物可生产，已立即触发生产');
-            facilities = await this.refreshFacilities(facilities);
+              .then(() => true)
+              .catch(() => false);
+            if (ok) {
+              ops += 1;
+              this.log('[牧场] 喂罐头后动物可生产，已立即触发生产');
+              facilities = await this.refreshFacilities(facilities);
+            }
           }
         }
       }
@@ -620,16 +640,19 @@ export class RanchActions {
             const toAdd = Math.min(room, grassAvail);
             if (toAdd <= 0) continue;
             await this.guard.waitAction();
-            await this.client
+            const ok = await this.client
               .call(FEED_SVC, 'AddFeed', {
                 instance_id: Number(f.instance_id),
                 add_count: toAdd,
                 use_gold: false,
               })
-              .catch(() => {});
-            grassAvail -= toAdd;
-            ops += 1;
-            this.log(`[牧场] 已向牧草机补充牧草 x${toAdd}`);
+              .then(() => true)
+              .catch(() => false);
+            if (ok) {
+              grassAvail -= toAdd;
+              ops += 1;
+              this.log(`[牧场] 已向牧草机补充牧草 x${toAdd}`);
+            }
           }
         }
       }
@@ -660,11 +683,14 @@ export class RanchActions {
         seen.add(id);
         if (t.is_unlocked && !t.is_claimed && total > 0 && prog >= total) {
           await this.guard.waitAction();
-          await this.client
+          const ok = await this.client
             .call(TASK_SVC, 'ClaimTaskReward', { id, do_shared: Number(t.share_multiple || 0) > 1 })
-            .catch(() => {});
-          ops += 1;
-          this.log(`[牧场] 已领取牧场任务: ${t.desc || `#${id}`}`);
+            .then(() => true)
+            .catch(() => false);
+          if (ok) {
+            ops += 1;
+            this.log(`[牧场] 已领取牧场任务: ${t.desc || `#${id}`}`);
+          }
         }
       }
       this.completedPhases.add('book_tasks');
@@ -672,9 +698,6 @@ export class RanchActions {
     }
 
     this.updateNextActionAt(facilities);
-    if (ops > 0) {
-      this.log(`[牧场] 本轮牧场巡查完成，共执行 ${ops} 次操作`);
-    }
     return ops;
   }
 
