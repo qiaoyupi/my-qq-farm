@@ -24,6 +24,7 @@ if [ -f .bot.pid ] && kill -0 "$(cat .bot.pid)" 2>/dev/null; then
 fi
 
 mkdir -p logs
+export PATH="${N_PREFIX:-$HOME/n}/n/versions/node/22.21.1/bin:$PATH"
 nohup node index.js >> logs/bot.log 2>&1 &
 echo $! > .bot.pid
 echo "✅ 已后台启动 (PID: $(cat .bot.pid))，日志: $PROJECT_DIR/logs/bot.log"
