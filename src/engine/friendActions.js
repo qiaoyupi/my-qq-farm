@@ -46,7 +46,7 @@ export class FriendActions {
       this.canGetHelpExp = true;
       this.lastResetDate = today;
       if (wasDisabled) {
-        this.log('[好友] 跨日重置，已自动恢复好友帮扶');
+        this.log('[好友农场] 跨日重置，已自动恢复好友帮扶');
       }
     }
   }
@@ -101,7 +101,7 @@ export class FriendActions {
     const suffix = CONFIG.farm.helpProtectDogIgnoreExpLimit
       ? '（已确认养护主犬的好友仍继续帮扶刷礼包，跨日全量恢复）'
       : '（跨日自动恢复）';
-    this.log(`[好友] 今日帮扶经验已达上限，停止普通好友纯帮扶进门${suffix}`);
+    this.log(`[好友农场] 今日帮扶经验已达上限，停止普通好友纯帮扶进门${suffix}`);
   }
 
   async checkExpGainAfterHelp(beforeExp) {
@@ -213,7 +213,7 @@ export class FriendActions {
     if (totalHelp > 0) parts.push(`帮扶 ${totalHelp} 块地`);
     if (totalSteal > 0) parts.push(`偷菜 ${totalSteal} 块地`);
     if (parts.length > 0) {
-      this.log(`[好友] 巡查 ${visited} 位好友完成: ${parts.join('，')}`);
+      this.log(`[好友农场] 巡查 ${visited} 位好友完成: ${parts.join('，')}`);
     }
     return { visited, totalHelp, totalSteal };
   }
@@ -310,7 +310,7 @@ export class FriendActions {
               : sum;
           }, 0);
           if (dogGiftCount > 0) {
-            this.log(`[好友] 帮扶触发护主犬「同气连枝」，获得礼包 x${dogGiftCount}`);
+            this.log(`[好友农场] 帮扶触发护主犬「同气连枝」，获得礼包 x${dogGiftCount}`);
           }
           helpCount += farmIds.length;
         }
@@ -341,6 +341,6 @@ export class FriendActions {
     await this.guard.waitAction();
     await this.client.call(FRIEND_SVC, 'AcceptFriends', { friend_gids: gids });
     recordKnownFriendGids(gids, Number(this.client.gid || 0), this.log, '好友申请');
-    this.log(`[好友] 已自动同意 ${gids.length} 条好友申请`);
+    this.log(`[好友农场] 已自动同意 ${gids.length} 条好友申请`);
   }
 }

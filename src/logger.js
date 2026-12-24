@@ -47,6 +47,7 @@ const TAG_COLORS = {
   农田: ANSI.brightGreen,
   牧场: ANSI.brightYellow,
   好友牧场: ANSI.yellow,
+  好友农场: ANSI.brightCyan,
   好友: ANSI.brightCyan,
   仓库: ANSI.brightMagenta,
   商城: ANSI.brightMagenta,
