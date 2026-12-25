@@ -56,12 +56,33 @@ const scheduler = new FarmScheduler({
   notify: sendAlert,
 });
 
+function msUntilNextNoon() {
+  const now = new Date();
+  const next = new Date(now);
+  next.setHours(12, 0, 0, 0);
+  if (next.getTime() <= now.getTime()) {
+    next.setDate(next.getDate() + 1);
+  }
+  return Math.max(1000, next.getTime() - now.getTime());
+}
+
+let refCheckTimer = null;
+function scheduleDailyRefCheck() {
+  refCheckTimer = setTimeout(() => {
+    checkRefRepoUpdate().finally(() => scheduleDailyRefCheck());
+  }, msUntilNextNoon());
+  refCheckTimer.unref?.();
+}
+
 checkRefRepoUpdate();
+scheduleDailyRefCheck();
+
 startHotReloadServer(scheduler);
 scheduler.start();
 
 process.on('SIGINT', () => {
   console.log('\n[Main] 收到退出信号，正在优雅关闭...');
+  if (refCheckTimer) clearTimeout(refCheckTimer);
   scheduler.stop();
   process.exit(0);
 });
