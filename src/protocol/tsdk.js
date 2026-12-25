@@ -4,8 +4,8 @@ import https from 'node:https';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
-const TSDK_VERSION = 'v3.9.0.1797539261';
-const TSDK_SHA256 = '788149d355a1e16252cc38e6f1cbad2af1a8b2ea56aa43288348d2138e66a60a';
+const TSDK_VERSION = 'v3.9.0.1798110877';
+const TSDK_SHA256 = 'a7b1934b07b296304831e085470d7ee358a21b256d0331b727b15c468c025422';
 const QQ_APP_ID = '1112386029';
 const TSDK_GAME_ID = 3167;
 const TSDK_APP_KEY = '0';
