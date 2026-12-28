@@ -40,7 +40,6 @@ export const CONFIG = {
     autoFreeGifts: true,          // 自动领商城免费礼包、QQ会员、月卡、每日分享
     autoBuyGoldBeanCollectionGift: true,  // 每周自动用金豆豆购买商城「金豆豆藏品礼包」(限购50，绝不花钻石/点券)
     autoOpenGoldBeanCollectionGift: true, // 自动开启背包中的「金豆豆藏品礼包」(101619)
-    autoQingMei: false,           // 琼酿换万金（活动已结束，默认关闭）
 
     // 牧场 & 宠物
     autoRanch: true,              // 自动牧场（清理污物、收获、触发生产、补牧草、领牧场任务）
@@ -60,6 +59,23 @@ export const CONFIG = {
     travelGuardSwap: true,        // 出游时允许临时收回守护犬，出发后自动派另一只接替看护
     travelBuyFoodGold: true,      // 行囊食物库存不足时允许用金币自动补买（绝不花点券/钻石）
     travelAutoActivateCollection: true, // 川蜀文创藏品自动激活（仅 0→1 星，不升星）+ 自动领藏品评分奖励
+
+    // QQ 餐厅（场景 3，全程绝不消耗点券/钻石）
+    autoRestaurant: true,                     // 自动餐厅总开关
+    restaurantCheckMinutes: 5,                // 餐厅常态巡查间隔（分钟）
+    restaurantRestockThresholdPercent: 20,    // 菜品库存低于该百分比时自动补满
+    restaurantAutoOrders: true,               // 自动下单、上菜、结账
+    restaurantAutoRestock: true,              // 自动补货
+    restaurantAutoResearch: true,             // 自动研发新菜谱（仅用美食金币 1034）
+    restaurantAutoStudy: true,                // 自动去好友餐厅偷师与结算召回
+    restaurantAutoStaffClaim: true,           // 自动领取兼职工资
+    restaurantAutoHire: true,                 // 自动雇佣空闲员工（优先好友）
+    restaurantAutoUseTakeout: true,           // 自动使用背包餐厅外卖道具
+    restaurantEventClaim: true,               // 自动领开业大吉、爆单计划（仅免费档）、餐厅相聚奖励
+    restaurantAutoTasks: true,                // 自动领餐厅成长/每日任务（支持 1.5/2 倍分享奖励）
+    restaurantAutoDailyGift: true,            // 自动领餐厅商城每日免费礼包
+    restaurantAutoBuild: true,                // 满足条件且美食金币足够时自动扩建与升级家具
+    restaurantAutoSocial: true,               // 自动清理自己/好友餐厅垃圾与社交道具、好友餐厅蹭饭
 
     // 好友互动（默认开启：按摘要过滤，单次操作约 1.6 秒拟人间隔；夜间由调度器按类隔离 2~5 分钟）
     autoAcceptFriends: true,      // 自动同意好友申请

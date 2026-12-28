@@ -14,7 +14,6 @@ const SHOP_SVC = 'gamepb.shoppb.ShopService';
 const ITEM_SVC = 'gamepb.itempb.ItemService';
 const PHASE_MATURE = 6;
 const PHASE_DEAD = 7;
-const HEIBULIN_SEED_ID = 20017; // 黑布林种子（琼酿换万金核心原料）
 
 function toMs(ts) {
   const n = Number(ts || 0);
@@ -303,10 +302,6 @@ export class FarmActions {
       if (preferredSeedId > 0) {
         if (a.seedId === preferredSeedId && b.seedId !== preferredSeedId) return -1;
         if (b.seedId === preferredSeedId && a.seedId !== preferredSeedId) return 1;
-      }
-      if (CONFIG.farm.autoQingMei) {
-        if (a.seedId === HEIBULIN_SEED_ID && b.seedId !== HEIBULIN_SEED_ID) return -1;
-        if (b.seedId === HEIBULIN_SEED_ID && a.seedId !== HEIBULIN_SEED_ID) return 1;
       }
       if (b.expPerHour !== a.expPerHour) return b.expPerHour - a.expPerHour;
       return b.seedId - a.seedId;

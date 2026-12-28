@@ -231,7 +231,6 @@ export class DailyActions {
       const id = Number(it.id || 0);
       const count = Number(it.count || 0);
       if (id <= 0 || count <= 0 || id === 7001 || isLocked(it)) continue; // 7001=牧草保留
-      if (CONFIG.farm.autoQingMei && id === 40017) continue; // 40017=黑布林果实留给「琼酿换万金」酿造
       if (!isFruitItemId(id)) continue;
       if (it.show?.restriction?.text) continue; // 服务端明确标注限售的条目直接跳过
 

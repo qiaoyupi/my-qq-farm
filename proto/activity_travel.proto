@@ -34,6 +34,7 @@ message GrowthFundTierView {
     repeated GrowthFundConditionView conditions = 2;
     repeated corepb.Item reward = 3;
     int32 state = 4; // 1=未达成, 2=可领, 3=已领
+    bool claimable = 5;
 }
 
 message ActivityBodyGrowthFund {
@@ -125,6 +126,76 @@ message SettleQingMeiBrewRequest {
     Params params = 114;
 }
 
+message ActivityTaskInfo {
+    int64 task_id = 1;
+    int64 progress = 2;
+    int64 target = 3;
+    int32 status = 4;
+    repeated corepb.Item reward = 5;
+    string desc = 6;
+    int64 unlock_day = 7;
+}
+
+message ActivityTaskTierInfo {
+    int64 tier_id = 1;
+    int64 threshold = 2;
+    repeated corepb.Item reward = 3;
+    int32 status = 4;
+}
+
+message ActivityBodyTask {
+    repeated ActivityTaskInfo tasks = 1;
+    int64 tier_points = 2;
+    repeated ActivityTaskTierInfo tiers = 3;
+}
+
+message InviteGiftTierInfo {
+    int64 tier_id = 1;
+    int64 required_invites = 2;
+    repeated corepb.Item reward = 3;
+    int32 status = 4;
+    int64 progress = 5;
+}
+
+message ActivityBodyInviteGift {
+    int64 valid_invites = 1;
+    repeated InviteGiftTierInfo tiers = 2;
+}
+
+message ActivityTaskClaimReq { int64 task_id = 1; }
+message ActivityTaskClaimRsp {
+    repeated int64 claimed_task_ids = 1;
+    repeated corepb.Item awards = 2;
+}
+
+message ActivityTaskTierClaimReq { int64 tier_id = 1; }
+message ActivityTaskTierClaimRsp {
+    repeated int64 claimed_tier_ids = 1;
+    repeated corepb.Item awards = 2;
+}
+
+message GrowthFundClaimReq {
+    int32 tier_id = 1;
+}
+
+message InviteGiftClaimAllReq {
+    repeated int64 tier_ids = 1;
+}
+
+message InviteGiftClaimAllRsp {
+    repeated int64 claimed_tier_ids = 1;
+    repeated corepb.Item awards = 2;
+}
+
+message RestaurantOperateRequest {
+    int64 id = 1;
+    int64 cmd = 2;
+    ActivityTaskClaimReq task_claim = 182;
+    ActivityTaskTierClaimReq task_tier_claim = 183;
+    GrowthFundClaimReq growth_fund_claim = 200;
+    InviteGiftClaimAllReq invite_gift_claim_all = 210;
+}
+
 message ActivityData {
     ActivityContent activity = 1;
     repeated ActivityData children = 2;
@@ -132,6 +203,8 @@ message ActivityData {
     QingMeiBrewData qingmei_brew = 108;
     QingMeiQuote qingmei_quote = 114;
     ActivityBodyGrowthFund growth_fund = 122;
+    ActivityBodyTask task = 124;
+    ActivityBodyInviteGift invite_gift = 131;
 }
 
 message ActivityWindow {
@@ -159,4 +232,7 @@ message ActivityOperateReply {
     QingMeiQuote qingmei_quote = 114;
     QingMeiSettlement qingmei_settlement = 115;
     ClaimGrowthFundRsp growth_fund_claim = 176;
+    ActivityTaskClaimRsp task_claim = 182;
+    ActivityTaskTierClaimRsp task_tier_claim = 183;
+    InviteGiftClaimAllRsp invite_gift_claim_all = 210;
 }

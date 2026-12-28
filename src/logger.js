@@ -46,6 +46,7 @@ const TAG_ALIAS = {
 const TAG_COLORS = {
   农田: ANSI.brightGreen,
   牧场: ANSI.brightYellow,
+  餐厅: ANSI.yellow,
   好友牧场: ANSI.yellow,
   好友农场: ANSI.brightCyan,
   好友: ANSI.brightCyan,
@@ -62,7 +63,6 @@ const TAG_COLORS = {
   旅行: ANSI.brightBlue,
   川蜀: ANSI.brightBlue,
   藏品: ANSI.brightBlue,
-  琼酿: ANSI.cyan,
   夜间低频: ANSI.blue,
   调度: ANSI.gray,
   WS: ANSI.cyan,

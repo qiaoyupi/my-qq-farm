@@ -3,9 +3,9 @@ import { writeLog, getLogs } from '../logger.js';
 import { DailyActions } from './dailyActions.js';
 import { FriendActions } from './friendActions.js';
 import { RanchActions } from './ranchActions.js';
+import { RestaurantActions } from './restaurantActions.js';
 import { PetActions } from './petActions.js';
 import { TravelActions } from './travelActions.js';
-import { QingMeiActions } from './qingmeiActions.js';
 
 function randBetween(minMs, maxMs) {
   return minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs + 1));
@@ -18,8 +18,8 @@ export class FarmScheduler {
     this.guard = guard;
     this.notify = notify;
     this.daily = new DailyActions(client, guard, (m, lvl) => this.log(m, lvl));
-    this.qingmei = new QingMeiActions(client, guard, (m, lvl) => this.log(m, lvl));
     this.ranch = new RanchActions(client, guard, (m, lvl) => this.log(m, lvl));
+    this.restaurant = new RestaurantActions(client, guard, (m, lvl) => this.log(m, lvl));
     this.pets = new PetActions(client, guard, (m, lvl) => this.log(m, lvl));
     this.travel = new TravelActions(client, guard, (m, lvl) => this.log(m, lvl));
     this.friends = new FriendActions(client, guard, (m, lvl) => this.log(m, lvl));
@@ -38,6 +38,7 @@ export class FarmScheduler {
     this.nextFarmAt = 0;
     this.nextFarmMatureAt = Infinity;
     this.nextRanchAt = 0;
+    this.nextRestaurantAt = 0;
     this.nextFriendAt = 0;
     this.nextFriendRanchAt = 0;
     this.nextDailyAt = 0;
@@ -144,6 +145,10 @@ export class FarmScheduler {
         this.nextRanchAt = Date.now();
         this.handlePushWake('ranch', '牧场场景已解锁');
       }
+      if (sceneIds.includes(3) && CONFIG.farm.autoRestaurant) {
+        this.nextRestaurantAt = Date.now();
+        this.log('[餐厅] 收到服务端推送：餐厅场景已解锁');
+      }
     };
     this.client.onTaskInfoNotify = (taskInfo) => {
       if (!CONFIG.farm.autoTask || !taskInfo) return;
@@ -201,6 +206,7 @@ export class FarmScheduler {
     this.nextFarmAt = 0;
     this.nextFarmMatureAt = Infinity;
     this.nextRanchAt = 0;
+    this.nextRestaurantAt = 0;
     this.nextFriendAt = 0;
     this.nextFriendRanchAt = 0;
     this.nextDailyAt = 0;
@@ -219,6 +225,7 @@ export class FarmScheduler {
       nextChecks: {
         farm: Number.isFinite(this.nextFarmAt) && this.nextFarmAt > 0 ? this.nextFarmAt : 0,
         ranch: Number.isFinite(this.nextRanchAt) && this.nextRanchAt > 0 ? this.nextRanchAt : 0,
+        restaurant: Number.isFinite(this.nextRestaurantAt) && this.nextRestaurantAt > 0 ? this.nextRestaurantAt : 0,
         friend: Number.isFinite(this.nextFriendAt) && this.nextFriendAt > 0 ? this.nextFriendAt : 0,
         friendRanch: Number.isFinite(this.nextFriendRanchAt) && this.nextFriendRanchAt > 0 ? this.nextFriendRanchAt : 0,
       },
@@ -583,6 +590,13 @@ export class FarmScheduler {
       });
     }
 
+    if (this.restaurant.isUnlocked() && CONFIG.farm.autoRestaurant) {
+      candidates.push({
+        at: this.nextRestaurantAt || now + 60_000,
+        reason: '餐厅巡查',
+      });
+    }
+
     if (CONFIG.farm.autoAcceptFriends || CONFIG.farm.helpFriends || CONFIG.farm.stealFriends) {
       candidates.push({
         at: this.nextFriendAt || now + 120_000,
@@ -693,12 +707,23 @@ export class FarmScheduler {
         this.nextRanchAt = Infinity;
       }
 
+      // 2.5 自家 QQ 餐厅（场景 3，按配置间隔独立巡查，结束后自动切回农场场景 1）
+      if (this.restaurant.isUnlocked() && CONFIG.farm.autoRestaurant) {
+        if (isNight || now >= this.nextRestaurantAt) {
+          if (ranAnyCategory) await this.guard.waitCategoryGap();
+          await this.restaurant.runRoutine();
+          ranAnyCategory = true;
+          const rstMinutes = Math.max(1, Math.min(60, Number(CONFIG.farm.restaurantCheckMinutes || 5)));
+          this.nextRestaurantAt = Date.now() + rstMinutes * 60_000 + randBetween(0, 15_000);
+        }
+      } else {
+        this.nextRestaurantAt = Infinity;
+      }
+
       // 3. 日常 / 活动 / 宠物 / 旅行（各子模块自带每日或 10~30 分钟冷却，15 分钟统一巡检一次）
       if (isNight || now >= this.nextDailyAt) {
         if (ranAnyCategory) await this.guard.waitCategoryGap();
         await this.daily.runRoutine();
-        await this.guard.waitCategoryGap();
-        await this.qingmei.runRoutine();
         await this.guard.waitCategoryGap();
         await this.pets.runRoutine();
         await this.guard.waitCategoryGap();
@@ -746,6 +771,7 @@ export class FarmScheduler {
         const nextNightWakeAt = Date.now() + waitMs;
         this.nextFarmAt = nextNightWakeAt;
         if (Number.isFinite(this.nextRanchAt)) this.nextRanchAt = nextNightWakeAt;
+        if (Number.isFinite(this.nextRestaurantAt)) this.nextRestaurantAt = nextNightWakeAt;
         if (Number.isFinite(this.nextFriendAt)) this.nextFriendAt = nextNightWakeAt;
         if (Number.isFinite(this.nextFriendRanchAt)) this.nextFriendRanchAt = nextNightWakeAt;
         this.nextDailyAt = nextNightWakeAt;
