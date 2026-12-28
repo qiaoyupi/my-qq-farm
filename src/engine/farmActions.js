@@ -15,6 +15,16 @@ const ITEM_SVC = 'gamepb.itempb.ItemService';
 const PHASE_MATURE = 6;
 const PHASE_DEAD = 7;
 
+export function getLandTypeByLevel(level) {
+  const lv = Number(level || 0);
+  if (lv === 6) return 'blue-crystal';
+  if (lv >= 5) return 'purple-gold';
+  if (lv === 4) return 'gold';
+  if (lv === 3) return 'black';
+  if (lv === 2) return 'red';
+  return 'normal';
+}
+
 function toMs(ts) {
   const n = Number(ts || 0);
   if (!n) return 0;
@@ -157,6 +167,7 @@ export class FarmActions {
         unlocked: Boolean(l.unlocked),
         isOccupiedSlave,
         level: Number(l.level || 0),
+        landType: getLandTypeByLevel(l.level),
         couldUnlock: Boolean(l.could_unlock),
         couldUpgrade: Boolean(l.could_upgrade),
         isEmpty: Boolean(l.unlocked) && !isOccupiedSlave && !hasPlant,
@@ -275,6 +286,10 @@ export class FarmActions {
 
   async getBagSeedsList(excludeSeedIds = new Set()) {
     const preferredSeedId = Number(CONFIG.farm.defaultSeedId || 0);
+    const priorityList = Array.isArray(CONFIG.farm.bagSeedPriority)
+      ? CONFIG.farm.bagSeedPriority.map((id) => Number(id)).filter((id) => id > 0)
+      : [];
+    const priorityIndex = new Map(priorityList.map((id, idx) => [id, idx]));
     const bag = await this.client.call(ITEM_SVC, 'Bag', {});
     const items = getBagItems(bag);
     const merged = new Map();
@@ -299,6 +314,9 @@ export class FarmActions {
       }
     }
     return [...merged.values()].sort((a, b) => {
+      const pa = priorityIndex.has(a.seedId) ? priorityIndex.get(a.seedId) : Infinity;
+      const pb = priorityIndex.has(b.seedId) ? priorityIndex.get(b.seedId) : Infinity;
+      if (pa !== pb) return pa - pb;
       if (preferredSeedId > 0) {
         if (a.seedId === preferredSeedId && b.seedId !== preferredSeedId) return -1;
         if (b.seedId === preferredSeedId && a.seedId !== preferredSeedId) return 1;
@@ -308,13 +326,27 @@ export class FarmActions {
     });
   }
 
+  filterLandIdsByFertilizerTypes(landIds, landLevelMap = null) {
+    const ids = [...new Set((landIds || []).map(Number).filter((n) => n > 0))];
+    if (!ids.length || !(landLevelMap instanceof Map) || landLevelMap.size === 0) return ids;
+    const allowed = Array.isArray(CONFIG.farm.fertilizerLandTypes)
+      ? new Set(CONFIG.farm.fertilizerLandTypes.map((t) => String(t).trim()).filter(Boolean))
+      : null;
+    if (!allowed || allowed.size === 0) return ids;
+    return ids.filter((id) => {
+      if (!landLevelMap.has(id)) return true;
+      return allowed.has(getLandTypeByLevel(landLevelMap.get(id)));
+    });
+  }
+
   /**
    * 对齐源站 planting.ts：
    * 1. 优先消耗背包可用种子，支持 2x2 等多格作物完整坐标布局（不传 auto_slave）；
-   * 2. 任一种子因任意原因种植失败或无合法布局时，立刻跳过并顺延尝试下一种，绝不死磕卡死整轮；
-   * 3. 背包种子用完或均无法放置后，再按商店策略买种补齐剩余空地。
+   * 2. 支持按 bagSeedPriority 排序与 bagSeedLandTypes 过滤目标土地类型；
+   * 3. 任一种子因任意原因种植失败或无合法布局时，立刻跳过并顺延尝试下一种，绝不死磕卡死整轮；
+   * 4. 背包种子用完或均无法放置后，再按商店策略买种补齐剩余空地。
    */
-  async plantEmptyLands(emptyLandIds, waitAction = null, logFn = null) {
+  async plantEmptyLands(emptyLandIds, waitAction = null, logFn = null, landLevelMap = null) {
     const emit = (msg, lvl = 'INFO') => {
       if (typeof logFn === 'function') logFn(msg, lvl);
       else if (lvl === 'WARN') console.warn(msg);
@@ -339,11 +371,29 @@ export class FarmActions {
       emit(`[农田] 读取背包种子失败，改走商店补种: ${e.message}`, 'WARN');
     }
 
+    const landTypeRuleMap =
+      CONFIG.farm.bagSeedLandTypes && typeof CONFIG.farm.bagSeedLandTypes === 'object'
+        ? CONFIG.farm.bagSeedLandTypes
+        : {};
+
     for (const seed of bagSeeds) {
       if (remaining.length === 0) break;
       if (failedSeedIds.has(seed.seedId)) continue;
 
-      const allLayouts = buildPlantingLayouts(remaining, seed.plantSize);
+      const rawAllowedTypes = landTypeRuleMap[seed.seedId] ?? landTypeRuleMap[String(seed.seedId)];
+      let eligibleRemaining = remaining;
+      if (Array.isArray(rawAllowedTypes) && rawAllowedTypes.length > 0 && landLevelMap instanceof Map && landLevelMap.size > 0) {
+        const allowedTypes = new Set(rawAllowedTypes.map((t) => String(t).trim()).filter(Boolean));
+        if (allowedTypes.size > 0) {
+          eligibleRemaining = remaining.filter((id) => {
+            if (!landLevelMap.has(id)) return false;
+            return allowedTypes.has(getLandTypeByLevel(landLevelMap.get(id)));
+          });
+        }
+      }
+      if (eligibleRemaining.length === 0) continue;
+
+      const allLayouts = buildPlantingLayouts(eligibleRemaining, seed.plantSize);
       const layouts = selectNonOverlappingLayouts(allLayouts, seed.count);
       if (layouts.length === 0) {
         continue;

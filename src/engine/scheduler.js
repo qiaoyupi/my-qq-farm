@@ -304,10 +304,11 @@ export class FarmScheduler {
 
   async runFarmCategory() {
     let allLands = await this.actions.fetchLands();
-    const socialEventIds = (allLands.socialEvents || [])
-      .map((e) => Number(e.item_id || 0))
-      .filter((n) => n > 0);
+    const socialEventIds = CONFIG.farm.skipOwnSocialCleanup
+      ? []
+      : (allLands.socialEvents || []).map((e) => Number(e.item_id || 0)).filter((n) => n > 0);
     let lands = allLands.filter((l) => l.unlocked && !l.isOccupiedSlave);
+    let landLevelMap = new Map(allLands.map((l) => [l.id, l.level]));
     this.lastLandCount = allLands.filter((l) => l.unlocked).length;
     let opCount = 0;
     let mutated = false;
@@ -406,14 +407,15 @@ export class FarmScheduler {
       }
     }
 
-    // 3. 连续种植空地（优先背包种子 + 支持 2x2 布局 + 失败自动跳过下一颗）+ 一键批量施普通肥
+    // 3. 连续种植空地（优先背包种子 + 支持 2x2 布局 + 按土质筛选 + 失败自动跳过下一颗）+ 一键批量施普通肥
     const emptyLands = CONFIG.farm.autoPlant ? lands.filter((l) => l.isEmpty) : [];
     const plantedIds = [];
     if (emptyLands.length > 0) {
       const plantRes = await this.actions.plantEmptyLands(
         emptyLands.map((l) => l.id),
         () => this.guard.waitAction(),
-        (m, lvl) => this.log(m, lvl)
+        (m, lvl) => this.log(m, lvl),
+        landLevelMap
       );
       if (plantRes.plantedIds.length > 0) {
         plantedIds.push(...plantRes.plantedIds);
@@ -423,11 +425,14 @@ export class FarmScheduler {
     }
 
     if (CONFIG.farm.autoFertilize) {
-      const fertTargets = [...new Set([
-        ...plantedIds,
-        ...postHarvest.growing,
-        ...lands.filter((l) => l.canNormalFertilize).map((l) => l.id),
-      ])];
+      const fertTargets = this.actions.filterLandIdsByFertilizerTypes(
+        [
+          ...plantedIds,
+          ...postHarvest.growing,
+          ...lands.filter((l) => l.canNormalFertilize).map((l) => l.id),
+        ],
+        landLevelMap
+      );
       if (fertTargets.length > 0) {
         await this.guard.waitAction();
         const fertTypes = await this.actions.fertilize(fertTargets).catch((e) => {
@@ -467,12 +472,13 @@ export class FarmScheduler {
       await this.guard.waitAction();
       allLands = await this.actions.fetchLands();
       lands = allLands.filter((l) => l.unlocked && !l.isOccupiedSlave);
+      landLevelMap = new Map(allLands.map((l) => [l.id, l.level]));
       this.lastLandCount = allLands.filter((l) => l.unlocked).length;
     }
 
     // 5. smart 模式一键批量有机催熟：催熟后立刻补收/卖果/铲除/重种，并对新种与多季地块一次性批量补普通肥
     if (CONFIG.farm.autoFertilize && String(CONFIG.farm.fertilizerMode || 'smart').toLowerCase() === 'smart') {
-      const fastIds = this.actions.getFastMatureLandIds(lands);
+      const fastIds = this.actions.filterLandIdsByFertilizerTypes(this.actions.getFastMatureLandIds(lands), landLevelMap);
       if (fastIds.length > 0) {
         const organicCount = await this.actions.fertilizeOrganicLoop(fastIds).catch((e) => {
           this.log(`[农田] 智能有机催熟跳过: ${e.message}`, 'WARN');
@@ -483,6 +489,7 @@ export class FarmScheduler {
           await this.guard.waitAction();
           allLands = await this.actions.fetchLands();
           lands = allLands.filter((l) => l.unlocked && !l.isOccupiedSlave);
+          landLevelMap = new Map(allLands.map((l) => [l.id, l.level]));
           this.lastLandCount = allLands.filter((l) => l.unlocked).length;
 
           const newlyMature = CONFIG.farm.autoHarvest ? lands.filter((l) => l.isMature) : [];
@@ -521,14 +528,18 @@ export class FarmScheduler {
                     const replantRes = await this.actions.plantEmptyLands(
                       postClass.removable,
                       () => this.guard.waitAction(),
-                      (m, lvl) => this.log(m, lvl)
+                      (m, lvl) => this.log(m, lvl),
+                      landLevelMap
                     );
                     replantedIds = replantRes.plantedIds;
                     opCount += replantRes.opCount;
                   }
                 }
               }
-              const postNormalTargets = [...new Set([...replantedIds, ...postClass.growing])];
+              const postNormalTargets = this.actions.filterLandIdsByFertilizerTypes(
+                [...replantedIds, ...postClass.growing],
+                landLevelMap
+              );
               if (postNormalTargets.length > 0) {
                 await this.guard.waitAction();
                 const fertTypes = await this.actions.fertilizeNormalOnly(postNormalTargets).catch(() => 0);
@@ -619,7 +630,7 @@ export class FarmScheduler {
     candidates.sort((a, b) => a.at - b.at);
     const chosen = candidates[0];
     return {
-      waitMs: Math.max(15_000, chosen.at - now),
+      waitMs: Math.max(10_000, chosen.at - now),
       reason: chosen.reason,
     };
   }
@@ -707,14 +718,22 @@ export class FarmScheduler {
         this.nextRanchAt = Infinity;
       }
 
-      // 2.5 自家 QQ 餐厅（场景 3，按配置间隔独立巡查，结束后自动切回农场场景 1）
+      // 2.5 自家 QQ 餐厅（场景 3，按配置秒级间隔独立巡查，繁忙时暂停 30 秒，结束后自动切回农场场景 1）
       if (this.restaurant.isUnlocked() && CONFIG.farm.autoRestaurant) {
         if (isNight || now >= this.nextRestaurantAt) {
           if (ranAnyCategory) await this.guard.waitCategoryGap();
           await this.restaurant.runRoutine();
           ranAnyCategory = true;
-          const rstMinutes = Math.max(1, Math.min(60, Number(CONFIG.farm.restaurantCheckMinutes || 5)));
-          this.nextRestaurantAt = Date.now() + rstMinutes * 60_000 + randBetween(0, 15_000);
+          const afterRst = Date.now();
+          if (this.restaurant.isBusyPaused()) {
+            this.nextRestaurantAt = Math.max(this.restaurant.busyUntil, afterRst + 30_000);
+          } else {
+            const rawSec = Number(CONFIG.farm.restaurantCheckSeconds);
+            const rstMs = Number.isFinite(rawSec) && rawSec > 0
+              ? Math.max(10, Math.min(300, rawSec)) * 1000
+              : Math.max(1, Math.min(60, Number(CONFIG.farm.restaurantCheckMinutes || 5))) * 60_000;
+            this.nextRestaurantAt = afterRst + rstMs + randBetween(0, Math.min(10_000, Math.floor(rstMs * 0.15)));
+          }
         }
       } else {
         this.nextRestaurantAt = Infinity;

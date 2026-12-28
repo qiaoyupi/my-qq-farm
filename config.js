@@ -62,19 +62,20 @@ export const CONFIG = {
 
     // QQ 餐厅（场景 3，全程绝不消耗点券/钻石）
     autoRestaurant: true,                     // 自动餐厅总开关
-    restaurantCheckMinutes: 5,                // 餐厅常态巡查间隔（分钟）
+    restaurantCheckSeconds: 60,               // 餐厅巡查间隔（秒，支持 10~300 秒；优先于 restaurantCheckMinutes）
+    restaurantCheckMinutes: 5,                // 兼容旧配置（仅当 restaurantCheckSeconds 未配置时生效）
     restaurantRestockThresholdPercent: 20,    // 菜品库存低于该百分比时自动补满
-    restaurantAutoOrders: true,               // 自动下单、上菜、结账
-    restaurantAutoRestock: true,              // 自动补货
+    restaurantAutoOrders: true,               // 自动下单、上菜、结账（含多轮复查）
+    restaurantAutoRestock: true,              // 自动上架空槽位 + 自动补货
     restaurantAutoResearch: true,             // 自动研发新菜谱（仅用美食金币 1034）
-    restaurantAutoStudy: true,                // 自动去好友餐厅偷师与结算召回
+    restaurantAutoStudy: true,                // 自动去好友餐厅偷师与结算召回（自动跳过非双向/拉黑好友）
     restaurantAutoStaffClaim: true,           // 自动领取兼职工资
     restaurantAutoHire: true,                 // 自动雇佣空闲员工（优先好友）
     restaurantAutoUseTakeout: true,           // 自动使用背包餐厅外卖道具
     restaurantEventClaim: true,               // 自动领开业大吉、爆单计划（仅免费档）、餐厅相聚奖励
     restaurantAutoTasks: true,                // 自动领餐厅成长/每日任务（支持 1.5/2 倍分享奖励）
     restaurantAutoDailyGift: true,            // 自动领餐厅商城每日免费礼包
-    restaurantAutoBuild: true,                // 满足条件且美食金币足够时自动扩建与升级家具
+    restaurantAutoBuild: true,                // 满足条件且美食金币足够时自动买/摆桌椅、扩建与升级家具
     restaurantAutoSocial: true,               // 自动清理自己/好友餐厅垃圾与社交道具、好友餐厅蹭饭
 
     // 好友互动（默认开启：按摘要过滤，单次操作约 1.6 秒拟人间隔；夜间由调度器按类隔离 2~5 分钟）
@@ -89,6 +90,10 @@ export const CONFIG = {
     knownFriendGids: [],          // 可选：手动补充已知 QQ 好友 GID（也会自动从最近访客记录收录到 data/known-friends.json）
 
     defaultSeedId: 0,             // 0 = 自动选当前等级可买的最高级种子；填具体 ID 则固定种该种子
+    bagSeedPriority: [],          // 可选：背包种子优先种植顺序（seedId 数组，排在前面的优先种）
+    bagSeedLandTypes: {},         // 可选：指定某背包种子仅种在特定土地类型（如 { 20010: ['blue-crystal', 'purple-gold'] }）
+    fertilizerLandTypes: ['blue-crystal', 'purple-gold', 'gold', 'black', 'red', 'normal'], // 允许施肥的土地类型白名单
+    skipOwnSocialCleanup: false,  // 是否跳过清理自家农场互动道具（默认 false，照常清理）
     fertilizerMode: 'smart',      // 'smart'=对齐源站(种后普通肥+成熟前智能有机催熟收割), 'both'=普通+有机都施, 'normal'=仅普通(1011), 'organic'=仅有机(1012)
     fertilizerSmartSeconds: 300,  // smart 模式下，距离成熟 <= 该秒数时才循环施有机肥催熟（默认 300 秒 = 5 分钟）
     fertilizerId: 1011,           // 仅 fertilizerMode='normal' 时生效，1011=普通化肥, 1012=有机化肥
