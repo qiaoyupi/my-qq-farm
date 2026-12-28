@@ -76,6 +76,7 @@ export const CONFIG = {
     restaurantAutoTasks: true,                // 自动领餐厅成长/每日任务（支持 1.5/2 倍分享奖励）
     restaurantAutoDailyGift: true,            // 自动领餐厅商城每日免费礼包
     restaurantAutoBuild: true,                // 满足条件且美食金币足够时自动买/摆桌椅、扩建与升级家具
+    restaurantAutoSkin: true,                 // 自动解锁（仅美食金币 1034）并应用最高装扮分家具皮肤
     restaurantAutoSocial: true,               // 自动清理自己/好友餐厅垃圾与社交道具、好友餐厅蹭饭
 
     // 好友互动（默认开启：按摘要过滤，单次操作约 1.6 秒拟人间隔；夜间由调度器按类隔离 2~5 分钟）
@@ -87,6 +88,9 @@ export const CONFIG = {
     friendFarmMaxPerRound: 8,     // 好友农场单轮最多拜访人数（顺序轮转）
     stealFriendRanch: true,       // 偷好友牧场产物
     friendRanchMaxPerRound: 8,    // 好友牧场单轮最多拜访人数（顺序轮转）
+    visitFriendRestaurant: true,  // 好友餐厅独立巡查（偷师、蹭饭、帮清垃圾）
+    friendRestaurantCheckMinutes: 5, // 好友餐厅巡查间隔（分钟）
+    friendRestaurantMaxPerRound: 8,  // 好友餐厅单轮最多蹭饭/帮清人数（顺序轮转）
     knownFriendGids: [],          // 可选：手动补充已知 QQ 好友 GID（也会自动从最近访客记录收录到 data/known-friends.json）
 
     defaultSeedId: 0,             // 0 = 自动选当前等级可买的最高级种子；填具体 ID 则固定种该种子

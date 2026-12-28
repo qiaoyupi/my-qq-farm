@@ -41,6 +41,7 @@ export class FarmScheduler {
     this.nextRestaurantAt = 0;
     this.nextFriendAt = 0;
     this.nextFriendRanchAt = 0;
+    this.nextFriendRestaurantAt = 0;
     this.nextDailyAt = 0;
     this.initialRunDone = false;
     this.lastFarmDoneAt = 0;
@@ -209,6 +210,7 @@ export class FarmScheduler {
     this.nextRestaurantAt = 0;
     this.nextFriendAt = 0;
     this.nextFriendRanchAt = 0;
+    this.nextFriendRestaurantAt = 0;
     this.nextDailyAt = 0;
   }
 
@@ -228,6 +230,7 @@ export class FarmScheduler {
         restaurant: Number.isFinite(this.nextRestaurantAt) && this.nextRestaurantAt > 0 ? this.nextRestaurantAt : 0,
         friend: Number.isFinite(this.nextFriendAt) && this.nextFriendAt > 0 ? this.nextFriendAt : 0,
         friendRanch: Number.isFinite(this.nextFriendRanchAt) && this.nextFriendRanchAt > 0 ? this.nextFriendRanchAt : 0,
+        friendRestaurant: Number.isFinite(this.nextFriendRestaurantAt) && this.nextFriendRestaurantAt > 0 ? this.nextFriendRestaurantAt : 0,
       },
       lastRunAt: this.lastRunAt,
       lastLandCount: this.lastLandCount,
@@ -622,6 +625,13 @@ export class FarmScheduler {
       });
     }
 
+    if (this.restaurant.isUnlocked() && CONFIG.farm.visitFriendRestaurant) {
+      candidates.push({
+        at: this.nextFriendRestaurantAt || now + 300_000,
+        reason: '好友餐厅',
+      });
+    }
+
     candidates.push({
       at: this.nextDailyAt || now + 300_000,
       reason: '日常/活动',
@@ -779,6 +789,24 @@ export class FarmScheduler {
         this.nextFriendRanchAt = Infinity;
       }
 
+      // 6. 好友餐厅（独立轮询：偷师、蹭饭、帮清理垃圾，按摘要精准筛选并顺序轮转）
+      if (this.restaurant.isUnlocked() && CONFIG.farm.visitFriendRestaurant) {
+        if (isNight || now >= this.nextFriendRestaurantAt) {
+          if (ranAnyCategory) await this.guard.waitCategoryGap();
+          await this.restaurant.runFriendRestaurantRoutine();
+          ranAnyCategory = true;
+          const afterFr = Date.now();
+          if (this.restaurant.isBusyPaused()) {
+            this.nextFriendRestaurantAt = Math.max(this.restaurant.busyUntil, afterFr + 30_000);
+          } else {
+            const frMinutes = Math.max(1, Math.min(60, Number(CONFIG.farm.friendRestaurantCheckMinutes || 5)));
+            this.nextFriendRestaurantAt = afterFr + frMinutes * 60_000 + randBetween(0, 30_000);
+          }
+        }
+      } else {
+        this.nextFriendRestaurantAt = Infinity;
+      }
+
       this.guard.recordSuccess();
       this.lastRunAt = Date.now();
 
@@ -793,6 +821,7 @@ export class FarmScheduler {
         if (Number.isFinite(this.nextRestaurantAt)) this.nextRestaurantAt = nextNightWakeAt;
         if (Number.isFinite(this.nextFriendAt)) this.nextFriendAt = nextNightWakeAt;
         if (Number.isFinite(this.nextFriendRanchAt)) this.nextFriendRanchAt = nextNightWakeAt;
+        if (Number.isFinite(this.nextFriendRestaurantAt)) this.nextFriendRestaurantAt = nextNightWakeAt;
         this.nextDailyAt = nextNightWakeAt;
       } else {
         ({ waitMs, reason } = this.pickNextDaytimeWake(Date.now()));

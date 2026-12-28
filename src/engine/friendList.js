@@ -110,7 +110,7 @@ function dedupeFriends(friends, selfGid = 0) {
 /**
  * 获取好友列表（兼容 QQ 新版 GetGameFriends + SyncAll + 最近访客自动发现，以及微信 GetAll）
  * @param {import('../protocol/client.js').FarmClient} client
- * @param {1 | 2} sceneId 1=农场 2=牧场
+ * @param {1 | 2 | 3} sceneId 1=农场 2=牧场 3=餐厅
  * @param {(msg: string, level?: string) => void} logFn
  */
 export async function fetchFriends(client, sceneId = 1, logFn = () => {}) {
@@ -118,7 +118,17 @@ export async function fetchFriends(client, sceneId = 1, logFn = () => {}) {
 
   if (CONFIG.platform !== 'qq') {
     const rep = await client.call(FRIEND_SVC, 'GetAll', { global_scene_id: sceneId });
-    return dedupeFriends(rep?.game_friends || rep?.friends || [], selfGid);
+    const blocked = new Set();
+    for (const row of rep?.blocked_players || []) {
+      const g = Number(row?.gid || 0);
+      if (g > 0) blocked.add(g);
+    }
+    for (const row of rep?.blocked_by_players || []) {
+      const g = Number(row?.gid || 0);
+      if (g > 0) blocked.add(g);
+    }
+    const raw = (rep?.game_friends || rep?.friends || []).filter((f) => !blocked.has(Number(f?.gid || 0)));
+    return dedupeFriends(raw, selfGid);
   }
 
   // QQ 端：
