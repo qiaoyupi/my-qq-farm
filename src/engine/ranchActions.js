@@ -185,6 +185,7 @@ export class RanchActions {
     this.completedPhases = new Set();
     this.yielded = false;
     this.lastOrganicBucketSecs = 0;
+    this.canBucketFullAt = new Map();
     this.doneDates = new Map();
     this.friendCooldownUntil = new Map();
   }
@@ -1042,7 +1043,7 @@ export class RanchActions {
     let normalBucketSecs = getBagItemCount(bag, 7003);
     let organicBucketSecs = getBagItemCount(bag, 7004);
 
-    // 1) 把背包里未锁定的罐头道具自动充入对应罐头桶
+    // 1) 把背包里未锁定的罐头道具自动充入对应罐头桶（带桶满跨轮记忆，避免反复空打 1003002）
     for (const it of bag.physical_items || []) {
       const id = Number(it?.id || 0);
       const count = Number(it?.count || 0);
@@ -1051,6 +1052,14 @@ export class RanchActions {
       const isNormal = NORMAL_CAN_SECS.has(id);
       const isOrganic = ORGANIC_CAN_SECS.has(id);
       if (!isNormal && !isOrganic) continue;
+
+      const bucketId = isNormal ? 7003 : 7004;
+      const bucketRemaining = isNormal ? normalBucketSecs : organicBucketSecs;
+      const fullAt = this.canBucketFullAt.get(bucketId);
+      if (fullAt !== undefined) {
+        if (bucketRemaining >= fullAt) continue;
+        this.canBucketFullAt.delete(bucketId);
+      }
 
       await this.guard.waitAction();
       try {
@@ -1069,8 +1078,11 @@ export class RanchActions {
         else organicBucketSecs += addSecs;
         ops += 1;
         this.log(`[牧场] 已将 ${isNormal ? '普通' : '有机'}罐头道具 x${count} 充入罐头桶`);
-      } catch {
-        // 罐头桶已满或不可用时跳过
+      } catch (e) {
+        const msg = String(e?.message || '');
+        if (/1003002|罐头容器已(?:达到上限|满)/.test(msg)) {
+          this.canBucketFullAt.set(bucketId, bucketRemaining);
+        }
       }
     }
 

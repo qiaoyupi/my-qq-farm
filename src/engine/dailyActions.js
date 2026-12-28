@@ -46,6 +46,7 @@ const NORMAL_FERT_HOURS = new Map([[80001, 1], [80002, 4], [80003, 8], [80004, 1
 const ORGANIC_FERT_HOURS = new Map([[80011, 1], [80012, 4], [80013, 8], [80014, 12]]);
 const CONTAINER_LIMIT_HOURS = 990;
 const CHARITY_SETTLEMENT_GIFT_ID = 101604;
+const COMPANION_GIFT_ID = 101351;
 const CHARITY_GIFT_COOLDOWN_MS = 5 * 60 * 1000;
 
 function todayKey() {
@@ -93,6 +94,7 @@ export class DailyActions {
     this.doneDates = new Map();
     this.lastEmailCheckAt = 0;
     this.lastCharityGiftCheckAt = 0;
+    this.lastCompanionGiftCheckAt = 0;
     this.lastCollectionGiftBuyAt = 0;
     this.lastCollectionGiftOpenAt = 0;
     this.lastIllustratedCheckAt = 0;
@@ -125,6 +127,7 @@ export class DailyActions {
       await this.openFertilizerPacks().catch((e) => this.log(`开启化肥礼包失败: ${e.message}`, 'WARN'));
     }
     await this.openCharitySettlementGifts().catch((e) => this.log(`开启公益结算礼包失败: ${e.message}`, 'WARN'));
+    await this.openCompanionGifts().catch((e) => this.log(`开启同气连枝礼包失败: ${e.message}`, 'WARN'));
     if (CONFIG.farm.autoTask) {
       await this.claimTasks().catch((e) => this.log(`领取任务失败: ${e.message}`, 'WARN'));
     }
@@ -356,6 +359,37 @@ export class DailyActions {
     }
     if (opened > 0) {
       this.log(`[仓库] 自动开启公益小红花结算礼包 x${opened}`);
+    }
+    return opened;
+  }
+
+  async openCompanionGifts() {
+    const now = Date.now();
+    if (now - this.lastCompanionGiftCheckAt < CHARITY_GIFT_COOLDOWN_MS) return 0;
+    this.lastCompanionGiftCheckAt = now;
+
+    const bag = await this.client.call(ITEM_SVC, 'Bag', {});
+    const gifts = getBagItems(bag).filter(
+      (it) => Number(it?.id || 0) === COMPANION_GIFT_ID && !isLocked(it) && Number(it?.count || 0) > 0
+    );
+    if (gifts.length === 0) return 0;
+
+    let opened = 0;
+    for (const it of gifts) {
+      const count = Math.max(1, Number(it.count || 0));
+      await this.guard.waitAction();
+      try {
+        const itemPayload = { id: COMPANION_GIFT_ID, count };
+        const uidStr = it.uid != null ? String(it.uid).trim() : '';
+        if (uidStr && uidStr !== '0') itemPayload.uid = uidStr;
+        await this.client.call(ITEM_SVC, 'Use', { item: itemPayload });
+        opened += count;
+      } catch {
+        // 背包变化或暂不可用时下次再试
+      }
+    }
+    if (opened > 0) {
+      this.log(`[仓库] 自动开启同气连枝礼包 x${opened}`);
     }
     return opened;
   }
