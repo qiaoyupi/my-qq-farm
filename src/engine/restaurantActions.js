@@ -6,8 +6,9 @@ import { fetchFriends } from './friendList.js';
 const RST_PKG = 'gamepb.restaurantpb';
 const ITEM_SVC = 'gamepb.itempb.ItemService';
 const TASK_SVC = 'gamepb.taskpb.TaskService';
+const SHOP_SVC = 'gamepb.shoppb.ShopService';
 const MALL_SVC = 'gamepb.mallpb.MallService';
-const FRIEND_SVC = 'gamepb.friendpb.FriendService';
+const VISIT_SVC = 'gamepb.visitpb.VisitService';
 const ACTIVITY_SVC = 'gamepb.activitypb.ActivityService';
 
 const FOOD_COIN_ID = 1034; // 美食金币
@@ -181,6 +182,7 @@ export class RestaurantActions {
     this.placementBlockedUntil = 0;
     this.blockedResearch = new Map();
     this.studyBlocked = new Map();
+    this.blockedShopGoods = new Map();
     this.nextFriendIndex = 0;
   }
 
@@ -209,6 +211,28 @@ export class RestaurantActions {
     if (reqType) opts.reqType = `${RST_PKG}.${reqType}`;
     if (respType) opts.respType = `${RST_PKG}.${respType}`;
     return this.client.call(`${RST_PKG}.${service}`, method, payload, 15000, opts);
+  }
+
+  // 参考 qq-farm-bot-li：访问好友餐厅操作前先 VisitService.EnterScene(scene=3)，结束后 LeaveScene
+  async withFriendRestaurant(hostGid, fn) {
+    await this.guard.waitAction();
+    await this.client.call(VISIT_SVC, 'EnterScene', {
+      host_gid: num(hostGid),
+      global_scene_id: 3,
+      reason: 2,
+    });
+    try {
+      return await fn();
+    } finally {
+      try {
+        await this.client.call(VISIT_SVC, 'LeaveScene', {
+          host_gid: num(hostGid),
+          global_scene_id: 3,
+        });
+      } catch {
+        // 离开好友场景失败不影响已完成操作
+      }
+    }
   }
 
   async getBag() {
@@ -450,30 +474,33 @@ export class RestaurantActions {
       if (!hostGid) continue;
       if ((this.studyBlocked.get(hostGid) || 0) > now) continue;
 
-      await this.guard.waitAction();
       try {
-        const candReply = await this.rpc('RestaurantStudyService', 'GetStudyCandidates', {
-          host_gid: hostGid,
-          host_type: 0,
+        const dispatchedDishName = await this.withFriendRestaurant(hostGid, async () => {
+          await this.guard.waitAction();
+          const candReply = await this.rpc('RestaurantStudyService', 'GetStudyCandidates', {
+            host_gid: hostGid,
+            host_type: 0,
+          });
+          const candidates = Array.isArray(candReply?.candidates) ? candReply.candidates : [];
+          const cand = candidates
+            .filter((r) => num(r.dish_id) > 0 && num(r.total_proficiency) < num(r.proficiency_cap))
+            .sort(
+              (a, b) =>
+                (num(b.proficiency_cap) - num(b.total_proficiency)) -
+                (num(a.proficiency_cap) - num(a.total_proficiency))
+            )[0];
+          if (!cand) return '';
+          await this.guard.waitAction();
+          await this.rpc('RestaurantStudyService', 'DispatchStudy', {
+            host_gid: hostGid,
+            dish_id: num(cand.dish_id),
+            host_type: 0,
+          });
+          return TABLES.dishMap.get(num(cand.dish_id))?.name || `菜品#${num(cand.dish_id)}`;
         });
-        const candidates = Array.isArray(candReply?.candidates) ? candReply.candidates : [];
-        const cand = candidates
-          .filter((r) => num(r.dish_id) > 0 && num(r.total_proficiency) < num(r.proficiency_cap))
-          .sort(
-            (a, b) =>
-              (num(b.proficiency_cap) - num(b.total_proficiency)) -
-              (num(a.proficiency_cap) - num(a.total_proficiency))
-          )[0];
-        if (!cand) continue;
-        await this.guard.waitAction();
-        await this.rpc('RestaurantStudyService', 'DispatchStudy', {
-          host_gid: hostGid,
-          dish_id: num(cand.dish_id),
-          host_type: 0,
-        });
-        const dishName = TABLES.dishMap.get(num(cand.dish_id))?.name || `菜品#${num(cand.dish_id)}`;
-        this.log(`[餐厅] 开始偷师：${dishName}（${friend.name || hostGid}）`);
-        return recalled ? `召回并续派 ${dishName}` : dishName;
+        if (!dispatchedDishName) continue;
+        this.log(`[餐厅] 开始偷师：${dispatchedDishName}（${friend.name || hostGid}）`);
+        return recalled ? `召回并续派 ${dispatchedDishName}` : dispatchedDishName;
       } catch (e) {
         const msg = String(e?.message || e || '');
         if (msg.includes('1054102') || msg.includes('非双向好友') || msg.includes('已拉黑')) {
@@ -603,37 +630,43 @@ export class RestaurantActions {
       const social = friend?.restaurant?.social;
       visited += 1;
 
-      if (social?.can_mooch) {
-        await this.guard.waitAction();
-        try {
-          await this.rpc('RestaurantSocialService', 'MoochDish', { host_gid: hostGid });
-          mooched += 1;
-        } catch (e) {
-          this.noteError(`蹭饭(${friend.name || hostGid})`, e);
-        }
-      }
-
-      if (social?.can_clean_trash && !this.isBusyPaused()) {
-        await this.guard.waitAction();
-        try {
-          const view = await this.rpc('RestaurantService', 'GetRestaurantVisitorView', {
-            host_gid: hostGid,
-            host_type: 0,
-          });
-          const trashIds = (view?.restaurant?.social?.trashes || [])
-            .map((t) => num(t?.trash_id))
-            .filter((id) => id > 0);
-          if (trashIds.length > 0) {
+      try {
+        await this.withFriendRestaurant(hostGid, async () => {
+          if (social?.can_mooch && !this.isBusyPaused()) {
             await this.guard.waitAction();
-            await this.rpc('RestaurantSocialService', 'CleanTrash', {
-              host_gid: hostGid,
-              trash_ids: trashIds,
-            });
-            helped += 1;
+            try {
+              await this.rpc('RestaurantSocialService', 'MoochDish', { host_gid: hostGid });
+              mooched += 1;
+            } catch (e) {
+              this.noteError(`蹭饭(${friend.name || hostGid})`, e);
+            }
           }
-        } catch (e) {
-          this.noteError(`帮清垃圾(${friend.name || hostGid})`, e);
-        }
+
+          if (social?.can_clean_trash && !this.isBusyPaused()) {
+            await this.guard.waitAction();
+            try {
+              const view = await this.rpc('RestaurantService', 'GetRestaurantVisitorView', {
+                host_gid: hostGid,
+                host_type: 0,
+              });
+              const trashIds = (view?.restaurant?.social?.trashes || [])
+                .map((t) => num(t?.trash_id))
+                .filter((id) => id > 0);
+              if (trashIds.length > 0) {
+                await this.guard.waitAction();
+                await this.rpc('RestaurantSocialService', 'CleanTrash', {
+                  host_gid: hostGid,
+                  trash_ids: trashIds,
+                });
+                helped += 1;
+              }
+            } catch (e) {
+              this.noteError(`帮清垃圾(${friend.name || hostGid})`, e);
+            }
+          }
+        });
+      } catch (e) {
+        this.noteError(`进入好友餐厅(${friend.name || hostGid})`, e);
       }
     }
     return { visited, mooched, helped };
@@ -1043,6 +1076,9 @@ export class RestaurantActions {
     if (this.isBusyPaused()) return 0;
     const layout = restaurant?.layout;
     if (!layout?.layout_id) return 0;
+    const level = num(restaurant?.profile?.level);
+    const decorLevel = num(restaurant?.score?.decor_level);
+    const now = Date.now();
     const unlocked = new Set((inventoryReply?.skin_ids || []).map((id) => num(id)).filter((id) => id > 0));
     const goods = Array.isArray(inventoryReply?.skin_goods) ? inventoryReply.skin_goods : [];
     let best = null;
@@ -1058,32 +1094,45 @@ export class RestaurantActions {
       );
       for (const row of goods) {
         if (!row || row.owned || !row.unlocked) continue;
+        const goodsId = num(row.id);
+        if (!goodsId || (this.blockedShopGoods.get(goodsId) || 0) > now) continue;
         if (num(row.limit_count) > 0 && num(row.bought_num) >= num(row.limit_count)) continue;
         const skin = skins.find(
-          (entry) => num(entry.id) === num(row.item_id) || num(entry.id) === num(row.id)
+          (entry) => num(entry.id) === num(row.item_id) || num(entry.id) === goodsId
         );
         if (!skin || num(skin.score) <= currentScore) continue;
-        const shop = shopGoodsOf(row.id);
+        const shop = shopGoodsOf(goodsId);
+        if (shop?.conds && !conditionMet(shop.conds, level, decorLevel)) continue;
         const currencyId = num(shop?.price_id || row.price_id || row.currency_id || FOOD_COIN_ID);
         if (FORBIDDEN_CURRENCY_IDS.has(currencyId) || currencyId !== FOOD_COIN_ID) continue;
         const price = num(shop?.price_count || row.price);
         if (price > 0 && wallet.balance < price) continue;
-        if (!best || num(skin.score) > num(best.skin.score)) {
-          best = { row, skin, price };
+        if (
+          !best ||
+          num(skin.score) > num(best.skin.score) ||
+          (num(skin.score) === num(best.skin.score) && price < best.price)
+        ) {
+          best = { row, goodsId, skin, price };
         }
       }
     }
     if (!best) return 0;
     await this.guard.waitAction();
     try {
-      const res = await this.client.call(MALL_SVC, 'Purchase', { goods_id: num(best.row.id), count: 1 });
-      if (res?.success === true || res?.success === undefined) {
-        wallet.balance = Math.max(0, wallet.balance - best.price);
-        this.log(`[餐厅] 解锁最高装扮分皮肤 #${num(best.skin.id)}（装扮分 ${num(best.skin.score)}，-${best.price} 美食金币）`);
-        return 1;
-      }
+      await this.client.call(SHOP_SVC, 'BuyGoods', {
+        goods_id: best.goodsId,
+        num: 1,
+        price: best.price,
+      });
+      wallet.balance = Math.max(0, wallet.balance - best.price);
+      this.log(`[餐厅] 解锁最高装扮分皮肤 #${num(best.skin.id)}（装扮分 ${num(best.skin.score)}，-${best.price} 美食金币）`);
+      return 1;
     } catch (error) {
-      this.noteError('解锁皮肤', error);
+      const msg = String(error?.message || error || '');
+      if (msg.includes('1004003') || msg.includes('商品未解锁') || msg.includes('1031001')) {
+        this.blockedShopGoods.set(best.goodsId, Date.now() + 30 * 60_000);
+      }
+      this.noteError(`解锁皮肤(商品#${best.goodsId})`, error);
     }
     return 0;
   }
@@ -1131,18 +1180,22 @@ export class RestaurantActions {
   }
 
   // 11b. 自动购买已解锁且未拥有的桌椅（严格仅限美食金币 1034，绝不花点券/钻石）
-  async autoBuyFurniture(inventoryReply, wallet) {
+  async autoBuyFurniture(inventoryReply, wallet, restaurant = null) {
     if (this.isBusyPaused()) return 0;
+    const level = num(restaurant?.profile?.level);
+    const decorLevel = num(restaurant?.score?.decor_level);
+    const now = Date.now();
     const goods = Array.isArray(inventoryReply?.furniture_goods) ? inventoryReply.furniture_goods : [];
     for (const row of goods) {
       if (!row || !row.unlocked || row.owned) continue;
       const id = num(row.id);
-      if (!id) continue;
+      if (!id || (this.blockedShopGoods.get(id) || 0) > now) continue;
       const cfg = furnitureOf(row.item_id);
       if (cfg?.furniture_type !== '桌椅') continue;
       if (num(row.limit_count) > 0 && num(row.bought_num) >= num(row.limit_count)) continue;
 
       const shop = shopGoodsOf(id);
+      if (shop?.conds && restaurant && !conditionMet(shop.conds, level, decorLevel)) continue;
       const currencyId = num(shop?.price_id || row.price_id || row.currency_id || FOOD_COIN_ID);
       if (FORBIDDEN_CURRENCY_IDS.has(currencyId) || currencyId !== FOOD_COIN_ID) continue;
       const price = num(shop?.price_count || row.price);
@@ -1150,14 +1203,20 @@ export class RestaurantActions {
 
       await this.guard.waitAction();
       try {
-        const res = await this.client.call(MALL_SVC, 'Purchase', { goods_id: id, count: 1 });
-        if (res?.success === true) {
-          wallet.balance -= price;
-          this.log(`[餐厅] 自动购买桌椅 ${row.name || cfg.furniture_type}（-${price} 美食金币）`);
-          return 1;
-        }
+        await this.client.call(SHOP_SVC, 'BuyGoods', {
+          goods_id: id,
+          num: 1,
+          price,
+        });
+        wallet.balance -= price;
+        this.log(`[餐厅] 自动购买桌椅 ${row.name || cfg.furniture_type}（-${price} 美食金币）`);
+        return 1;
       } catch (error) {
-        this.noteError('购买家具', error);
+        const msg = String(error?.message || error || '');
+        if (msg.includes('1004003') || msg.includes('商品未解锁') || msg.includes('1031001')) {
+          this.blockedShopGoods.set(id, Date.now() + 30 * 60_000);
+        }
+        this.noteError(`购买家具(商品#${id})`, error);
         return 0;
       }
     }
@@ -1372,7 +1431,7 @@ export class RestaurantActions {
             const placed = await this.autoPlaceFurniture(restaurant, inventoryReply);
             buildCount += placed;
             if (!placed && Date.now() >= this.placementBlockedUntil && !this.isBusyPaused()) {
-              const bought = await this.autoBuyFurniture(inventoryReply, wallet);
+              const bought = await this.autoBuyFurniture(inventoryReply, wallet, restaurant);
               if (bought) {
                 buildCount += bought;
                 try {
