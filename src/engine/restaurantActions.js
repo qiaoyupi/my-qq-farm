@@ -98,6 +98,7 @@ export class RestaurantActions {
     this.guard = guard;
     this.log = logFn;
     this.lastRunAt = 0;
+    this.lastStatusLogAt = 0;
     this.blockedResearch = new Map();
   }
 
@@ -152,6 +153,97 @@ export class RestaurantActions {
     return orders.length + checkoutOrderIds.length;
   }
 
+  async getRecipeOverview() {
+    return this.rpc(
+      'RestaurantRecipeService',
+      'GetAllRecipeProgress',
+      {},
+      'GetAllRecipeProgressRequest',
+      'RecipeProgressOverview'
+    );
+  }
+
+  countEmptySlots(restaurant) {
+    const slots = [
+      ...(restaurant?.dish_slots?.main_slot || []),
+      ...(restaurant?.dish_slots?.side_slot || []),
+    ];
+    return slots.filter((s) => s && s.unlocked !== false && num(s.slot_id) > 0 && num(s.dish_id) <= 0).length;
+  }
+
+  // 1.5 自动往已解锁的空槽位上架已掌握菜谱（recipe_state === 2）
+  async autoListEmptySlots(restaurant, overviewInput = null) {
+    const mainSlots = Array.isArray(restaurant?.dish_slots?.main_slot) ? restaurant.dish_slots.main_slot : [];
+    const sideSlots = Array.isArray(restaurant?.dish_slots?.side_slot) ? restaurant.dish_slots.side_slot : [];
+    const emptyMain = mainSlots.filter((s) => s && s.unlocked !== false && num(s.slot_id) > 0 && num(s.dish_id) <= 0);
+    const emptySide = sideSlots.filter((s) => s && s.unlocked !== false && num(s.slot_id) > 0 && num(s.dish_id) <= 0);
+    if (!emptyMain.length && !emptySide.length) return 0;
+
+    const overview = overviewInput || (await this.getRecipeOverview());
+    const rawRecipes = overview?.recipes || {};
+    const recipes = Array.isArray(rawRecipes) ? rawRecipes : Object.values(rawRecipes);
+
+    const usedDishIds = new Set(
+      [...mainSlots, ...sideSlots].map((s) => num(s?.dish_id)).filter((id) => id > 0)
+    );
+
+    const dishCoinValue = (dish) => {
+      const parsed = parseCosts(dish?.sell_price);
+      const coin = parsed.find((c) => c.id === FOOD_COIN_ID)?.count;
+      if (coin > 0) return coin;
+      const direct = Number(dish?.sell_price);
+      return Number.isFinite(direct) && direct > 0 ? direct : 0;
+    };
+
+    const pickCandidates = (targetType) => recipes
+      .filter((row) => row && num(row.recipe_state) === 2)
+      .map((row) => {
+        const dishId = num(row.dish_id);
+        const dish = TABLES.dishMap.get(dishId);
+        return dish && dish.dish_type === targetType ? { dishId, dish } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => {
+        const priceDiff = dishCoinValue(b.dish) - dishCoinValue(a.dish);
+        if (priceDiff !== 0) return priceDiff;
+        const expDiff = num(b.dish.exp) - num(a.dish.exp);
+        if (expDiff !== 0) return expDiff;
+        return b.dishId - a.dishId;
+      });
+
+    const mainCandidates = emptyMain.length ? pickCandidates('主餐') : [];
+    const sideCandidates = emptySide.length ? pickCandidates('配餐') : [];
+
+    let listed = 0;
+    const fillSlots = async (slots, candidates, label) => {
+      for (const slot of slots) {
+        const chosen = candidates.find((c) => !usedDishIds.has(c.dishId));
+        if (!chosen) break;
+        await this.guard.waitAction();
+        try {
+          const reply = await this.rpc('RestaurantRecipeService', 'ReplaceDish', {
+            slot_id: num(slot.slot_id),
+            dish_id: chosen.dishId,
+          });
+          usedDishIds.add(chosen.dishId);
+          slot.dish_id = chosen.dishId;
+          if (reply?.slot) {
+            if (num(reply.slot.capacity) > 0) slot.capacity = num(reply.slot.capacity);
+            slot.remaining = num(reply.slot.remaining);
+          }
+          listed += 1;
+          this.log(`[餐厅] 自动上架${label}：${chosen.dish.name}（槽位 #${num(slot.slot_id)}）`);
+        } catch (e) {
+          this.log(`[餐厅] 自动上架 ${chosen.dish.name} 失败: ${e.message}`, 'WARN');
+        }
+      }
+    };
+
+    await fillSlots(emptyMain, mainCandidates, '主餐');
+    await fillSlots(emptySide, sideCandidates, '配餐');
+    return listed;
+  }
+
   // 2. 自动补货（槽位库存低于阈值时补满）
   async autoRestock(restaurant, thresholdPercent) {
     const slots = [
@@ -179,14 +271,8 @@ export class RestaurantActions {
   }
 
   // 3. 自动研发新菜谱（仅花美食金币 1034，绝不花点券/钻石）
-  async autoResearch() {
-    const overview = await this.rpc(
-      'RestaurantRecipeService',
-      'GetAllRecipeProgress',
-      {},
-      'GetAllRecipeProgressRequest',
-      'RecipeProgressOverview'
-    );
+  async autoResearch(overviewInput = null) {
+    const overview = overviewInput || (await this.getRecipeOverview());
     const rawRecipes = overview?.recipes || {};
     const recipes = Array.isArray(rawRecipes) ? rawRecipes : Object.values(rawRecipes);
     const now = Date.now();
@@ -818,6 +904,13 @@ export class RestaurantActions {
       if (!restaurant) return 0;
 
       const summary = [];
+      let cachedRecipeOverview = null;
+      const getRecipeOverviewOnce = async () => {
+        if (cachedRecipeOverview !== null) return cachedRecipeOverview;
+        cachedRecipeOverview = await this.getRecipeOverview();
+        return cachedRecipeOverview;
+      };
+
       if (CONFIG.farm.restaurantAutoOrders) {
         try {
           const n = await this.autoOrders(restaurant);
@@ -826,6 +919,13 @@ export class RestaurantActions {
       }
       if (CONFIG.farm.restaurantAutoRestock) {
         try {
+          const emptyCount = this.countEmptySlots(restaurant);
+          if (emptyCount > 0) {
+            const listed = await this.autoListEmptySlots(restaurant, await getRecipeOverviewOnce());
+            if (listed > 0) { summary.push(`上架 ${listed}`); totalOps += listed; }
+          }
+        } catch (e) { this.log(`[餐厅] 自动上架失败: ${e.message}`, 'WARN'); }
+        try {
           const threshold = Math.max(1, Math.min(100, Number(CONFIG.farm.restaurantRestockThresholdPercent || 20)));
           const n = await this.autoRestock(restaurant, threshold);
           if (n > 0) { summary.push(`补货 ${n}`); totalOps += n; }
@@ -833,7 +933,7 @@ export class RestaurantActions {
       }
       if (CONFIG.farm.restaurantAutoResearch) {
         try {
-          const name = await this.autoResearch();
+          const name = await this.autoResearch(await getRecipeOverviewOnce());
           if (name) { summary.push(`研发 ${name}`); totalOps += 1; }
         } catch (e) { this.log(`[餐厅] 研发失败: ${e.message}`, 'WARN'); }
       }
@@ -907,6 +1007,14 @@ export class RestaurantActions {
 
       if (summary.length > 0) {
         this.log(`[餐厅] 本轮处理完成: ${summary.join('、')}`);
+      }
+      if (summary.length > 0 || Date.now() - this.lastStatusLogAt >= 30 * 60_000) {
+        const level = num(restaurant?.profile?.level);
+        const decorLevel = num(restaurant?.score?.decor_level);
+        const balance = await this.getItemBalance(FOOD_COIN_ID);
+        const emptySlots = this.countEmptySlots(restaurant);
+        this.log(`[餐厅] 状态: Lv.${level} | 装修 Lv.${decorLevel} | 美食金币 ${balance} | 空槽位 ${emptySlots}`);
+        this.lastStatusLogAt = Date.now();
       }
     } catch (e) {
       this.log(`[餐厅] 巡查异常: ${e.message}`, 'WARN');

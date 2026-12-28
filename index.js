@@ -17,8 +17,10 @@ import { sendAlert } from './src/notify/notifier.js';
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-async function checkRefRepoUpdate() {
-  const refDir = path.join(__dirname, 'qq-farm-bot-li');
+const REF_REPOS = ['qq-farm-bot-li', 'qq-farm-bot-render'];
+
+async function checkSingleRefRepo(repoName) {
+  const refDir = path.join(__dirname, repoName);
   if (!fs.existsSync(path.join(refDir, '.git'))) return;
 
   const git = (args) =>
@@ -37,12 +39,16 @@ async function checkRefRepoUpdate() {
         () => upstreamHead.slice(0, 7)
       );
       console.warn(
-        `[RefCheck] 源站有新提交 (${localHead.slice(0, 7)} -> ${latest})`
+        `[RefCheck] ${repoName} 有新提交 (${localHead.slice(0, 7)} -> ${latest})`
       );
     }
   } catch {
     // 离线或拉取超时静默跳过
   }
+}
+
+async function checkRefRepoUpdate() {
+  await Promise.allSettled(REF_REPOS.map((name) => checkSingleRefRepo(name)));
 }
 
 const initialCode = process.env.FARM_CODE || '';
