@@ -863,15 +863,26 @@ export class RestaurantActions {
       if (!actId) continue;
 
       if (group?.growth_fund) {
-        for (const tier of group.growth_fund.tiers || []) {
+        const fund = group.growth_fund;
+        const rawTiers = [
+          ...(Array.isArray(fund.tiers) ? fund.tiers : []),
+          ...(Array.isArray(fund.groups) ? fund.groups.flatMap((g) => (Array.isArray(g?.tiers) ? g.tiers : [])) : []),
+        ];
+        const claimedTierIds = new Set();
+        for (const tier of rawTiers) {
           if (this.isBusyPaused()) break;
-          if (!(tier?.claimable === true || num(tier?.state) === 2)) continue;
+          const tierId = num(tier?.tier_id);
+          if (tierId <= 0 || claimedTierIds.has(tierId)) continue;
+          const reached = tier?.reached === true || (num(tier?.state) === 2 && !tier?.free_claimed && !tier?.paid_claimed);
+          const canClaim = tier?.claimable === true || (num(tier?.state) === 2 && reached);
+          if (!canClaim) continue;
+          claimedTierIds.add(tierId);
           await this.guard.waitAction();
           try {
             await this.client.call(
               ACTIVITY_SVC,
               'Operate',
-              { id: actId, cmd: 76, growth_fund_claim: { tier_id: num(tier.tier_id) } },
+              { id: actId, cmd: 76, growth_fund_claim: { tier_id: tierId } },
               15000,
               {
                 reqType: 'gamepb.activitypb.RestaurantOperateRequest',
@@ -914,14 +925,18 @@ export class RestaurantActions {
     return total;
   }
 
-  // 9. 自动领取餐厅任务（含 1.5/2 倍分享奖励）
+  // 9. 自动领取餐厅任务（含 1.5/2 倍分享奖励）与活跃度宝箱
   async claimTasks() {
     let total = 0;
     const attempted = new Set();
+    let lastInfo = null;
+    let needRefresh = false;
     for (let pass = 0; pass < 5 && !this.isBusyPaused(); pass++) {
       const reply = await this.client.call(TASK_SVC, 'TaskInfo', { global_scene_id: 3 });
       const info = reply?.task_info;
       if (!info) break;
+      lastInfo = info;
+      needRefresh = false;
       const all = [
         ...(info.growth_tasks || []),
         ...(info.daily_tasks || []),
@@ -948,47 +963,89 @@ export class RestaurantActions {
           await this.client.call(TASK_SVC, 'ClaimTaskReward', { id, do_shared: useShare });
           total += 1;
           claimedThisPass += 1;
+          needRefresh = true;
         } catch (e) {
           this.noteError(`领取任务 ${t.desc || id}`, e);
         }
       }
       if (!claimedThisPass) break;
     }
+
+    if (needRefresh && !this.isBusyPaused()) {
+      try {
+        const reply = await this.client.call(TASK_SVC, 'TaskInfo', { global_scene_id: 3 });
+        if (reply?.task_info) lastInfo = reply.task_info;
+      } catch (e) {
+        this.noteError('刷新活跃度信息', e);
+      }
+    }
+
+    for (const active of lastInfo?.actives || []) {
+      if (this.isBusyPaused()) break;
+      const pointIds = (active.rewards || [])
+        .filter((r) => num(r.status) === 2)
+        .map((r) => num(r.point_id))
+        .filter((n) => n > 0);
+      if (!pointIds.length) continue;
+      await this.guard.waitAction();
+      try {
+        await this.client.call(TASK_SVC, 'ClaimDailyReward', {
+          type: num(active.type),
+          point_ids: pointIds,
+        });
+        total += pointIds.length;
+      } catch (e) {
+        this.noteError('领取活跃度宝箱', e);
+      }
+    }
     return total;
   }
 
-  // 10. 自动领取餐厅商城每日免费礼包（跳过分享/广告商品）
+  // 10. 自动领取餐厅商城每日免费礼包（覆盖 8=礼包商店、9=限时商店，跳过分享/广告商品）
   async claimDailyGift() {
-    const reply = await this.client.call(MALL_SVC, 'GetMallListBySlotType', {
-      slot_type: 8,
-      is_manual_open: false,
-      global_scene_id: 3,
-    });
-    const goods = Array.isArray(reply?.goods_list) ? reply.goods_list : [];
-    const free = goods.filter((g) => {
-      if (!g || !num(g.goods_id)) return false;
-      if (g.is_free !== true && num(g.price?.count) !== 0) return false;
-      if (g.ad_only || g.share?.share_only || /分享/.test(String(g.name || ''))) return false;
-      if (g.is_available === false) return false;
-      const limit = g.purchase_limit;
-      if (limit && num(limit.limit_count) > 0 && num(limit.bought_count) >= num(limit.limit_count)) {
-        return false;
-      }
-      return true;
-    });
-
     let bought = 0;
-    for (const g of free) {
+    const seenGoods = new Set();
+    for (const slotType of [8, 9]) {
       if (this.isBusyPaused()) break;
-      await this.guard.waitAction();
+      let reply;
       try {
-        const res = await this.client.call(MALL_SVC, 'Purchase', {
-          goods_id: num(g.goods_id),
-          count: 1,
+        reply = await this.client.call(MALL_SVC, 'GetMallListBySlotType', {
+          slot_type: slotType,
+          is_manual_open: false,
+          global_scene_id: 3,
         });
-        if (res?.success === true) bought += 1;
       } catch (e) {
-        this.noteError('每日礼包领取', e);
+        if (slotType === 8) this.noteError('读取餐厅商城', e);
+        continue;
+      }
+      const goods = Array.isArray(reply?.goods_list) ? reply.goods_list : [];
+      const free = goods.filter((g) => {
+        const gid = num(g?.goods_id);
+        if (!g || !gid || seenGoods.has(gid)) return false;
+        if (g.is_free !== true && num(g.price?.count) !== 0) return false;
+        if (g.ad_only || g.share?.share_only || /分享/.test(String(g.name || ''))) return false;
+        if (g.is_available === false) return false;
+        const limit = g.purchase_limit;
+        if (limit && num(limit.limit_count) > 0 && num(limit.bought_count) >= num(limit.limit_count)) {
+          return false;
+        }
+        return true;
+      });
+
+      for (const g of free) {
+        if (this.isBusyPaused()) break;
+        const gid = num(g.goods_id);
+        seenGoods.add(gid);
+        await this.guard.waitAction();
+        try {
+          const res = await this.client.call(MALL_SVC, 'Purchase', {
+            goods_id: gid,
+            count: 1,
+          });
+          if (res?.success === true) bought += 1;
+        } catch (e) {
+          this.noteError('每日礼包领取', e);
+        }
       }
     }
     return bought;
@@ -1417,15 +1474,7 @@ export class RestaurantActions {
           }
           if (inventoryReply && !this.isBusyPaused()) {
             if (CONFIG.farm.restaurantAutoSkin) {
-              const unlockedSkin = await this.autoUnlockBestSkin(restaurant, inventoryReply, wallet);
-              if (unlockedSkin) {
-                buildCount += unlockedSkin;
-                try {
-                  inventoryReply = await this.rpc('RestaurantBuildService', 'GetBuildInventory', {});
-                } catch (e) {
-                  this.noteError('读取建筑库存', e);
-                }
-              }
+              // 暂不自动购买未解锁皮肤（源站尚未验证真实购肤协议，避免 1004003 报错），仅自动应用已解锁的最高装扮分皮肤
               buildCount += await this.autoApplyBestSkins(restaurant, inventoryReply);
             }
             const placed = await this.autoPlaceFurniture(restaurant, inventoryReply);

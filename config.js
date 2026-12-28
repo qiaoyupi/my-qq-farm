@@ -76,7 +76,7 @@ export const CONFIG = {
     restaurantAutoTasks: true,                // 自动领餐厅成长/每日任务（支持 1.5/2 倍分享奖励）
     restaurantAutoDailyGift: true,            // 自动领餐厅商城每日免费礼包
     restaurantAutoBuild: true,                // 满足条件且美食金币足够时自动买/摆桌椅、扩建与升级家具
-    restaurantAutoSkin: true,                 // 自动解锁（仅美食金币 1034）并应用最高装扮分家具皮肤
+    restaurantAutoSkin: true,                 // 自动应用已解锁的最高装扮分家具皮肤（暂不自动购买未解锁皮肤）
     restaurantAutoSocial: true,               // 自动清理自己/好友餐厅垃圾与社交道具、好友餐厅蹭饭
 
     // 好友互动（默认开启：按摘要过滤，单次操作约 1.6 秒拟人间隔；夜间由调度器按类隔离 2~5 分钟）
