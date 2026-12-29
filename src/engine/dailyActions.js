@@ -403,14 +403,17 @@ export class DailyActions {
       ...(ti.growth_tasks || []),
       ...(ti.daily_tasks || []),
     ];
+    // 跳过牧场(4~6)与餐厅(7~9)跨空间任务，交由各自场景模块独立领取
+    const CROSS_SCENE_TASK_TYPES = new Set([4, 5, 6, 7, 8, 9]);
     const seen = new Set();
     let claimed = 0;
 
     for (const t of allTasks) {
       const id = Number(t?.id || 0);
+      const taskType = Number(t?.task_type || 0);
       const total = Number(t?.total_progress || 0);
       const prog = Number(t?.progress || 0);
-      if (id <= 0 || seen.has(id)) continue;
+      if (id <= 0 || seen.has(id) || CROSS_SCENE_TASK_TYPES.has(taskType)) continue;
       seen.add(id);
       if (t.is_unlocked && !t.is_claimed && total > 0 && prog >= total) {
         await this.guard.waitAction();

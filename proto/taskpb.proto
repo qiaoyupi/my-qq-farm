@@ -5,12 +5,22 @@ package gamepb.taskpb;
 import "corepb.proto";
 
 // ============ 任务类型 ============
-// 1 = 成长任务 (GROWTH_TASK)
-// 2 = 每日任务 (DAILY_TASK)
+enum TaskType {
+    TASK_TYPE_UNKNOWN = 0;
+    GROWTH_TASK = 1;            // 农场成长任务
+    DAILY_TASK = 2;             // 农场每日任务
+    SIDE_QUEST = 3;             // 农场支线任务
+    HOMESTEAD_GROWTH_TASK = 4;  // 牧场成长任务
+    HOMESTEAD_DAILY_TASK = 5;   // 牧场每日任务
+    HOMESTEAD_SIDE_QUEST = 6;   // 牧场支线任务
+    RESTAURANT_GROWTH_TASK = 7; // 餐厅成长任务
+    RESTAURANT_DAILY_TASK = 8;  // 餐厅每日任务
+    RESTAURANT_SIDE_QUEST = 9;  // 餐厅支线任务
+}
 
 // ============ 单个任务 ============
 message Task {
-    repeated corepb.Item extra_rewards = 14;
+    repeated corepb.Item activity_rewards = 14;
     int64 id = 1;                    // 任务ID
     int64 progress = 2;              // 当前进度
     bool is_claimed = 3;             // 是否已领取

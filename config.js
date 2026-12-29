@@ -6,7 +6,7 @@ export const CONFIG = {
   serverUrl: process.env.FARM_SERVER_URL || 'wss://gate-obt.nqf.qq.com/prod/ws',
   os: 'Windows',
   platform: 'qq',
-  clientVersion: '1.18.3.29_20261223',
+  clientVersion: '1.19.0.8_20261228',
   heartbeatIntervalMs: 25000,
 
   hotReloadHost: process.env.HOT_RELOAD_HOST || '127.0.0.1',
@@ -77,7 +77,7 @@ export const CONFIG = {
     restaurantAutoDailyGift: true,            // 自动领餐厅商城每日免费礼包
     restaurantAutoShare: true,                // 自动上报餐厅每日分享并领每日分享奖励与商城分享礼包
     restaurantAutoBuild: true,                // 满足条件且美食金币足够时自动买/摆桌椅、扩建与升级家具
-    restaurantAutoSkin: true,                 // 自动应用已解锁的最高装扮分家具皮肤（暂不自动购买未解锁皮肤）
+    restaurantAutoSkin: true,                 // 自动解锁（仅用美食金币 1034）并应用最高装扮分家具皮肤
     restaurantAutoBuyVoucherDecor: true,      // 允许用点券(1002)优先购买餐厅商城装扮/皮肤（绝不花钻石 1004，用完即停）
     restaurantVoucherMinReserve: 0,           // 餐厅点券保留底线（0=用完即停，可按需设保底如 500）
     restaurantAutoSocial: true,               // 自动清理自己/好友餐厅垃圾与社交道具、好友餐厅蹭饭
