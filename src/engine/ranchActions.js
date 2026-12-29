@@ -703,15 +703,14 @@ export class RanchActions {
 
     this.updateNextActionAt(facilities);
     if (activeBag) {
-      const ranchLevel = getRanchLevel(activeBag);
       const ranchCoins = getBagItemCount(activeBag, 1007);
       const pineCones = getBagItemCount(activeBag, 1008);
       const activePens = facilities.filter((f) => Number(f?.state) === 1 && f?.ranch);
       const animalCount = activePens.reduce((sum, f) => sum + Number(f.ranch.animal_count || 0), 0);
       const animalCap = activePens.reduce((sum, f) => sum + Number(f.ranch.capacity || 0), 0);
-      const statusKey = `${ranchLevel}:${animalCount}/${animalCap}`;
+      const statusKey = `${animalCount}/${animalCap}`;
       if (statusKey !== this.lastStatusKey || Date.now() - this.lastStatusLogAt >= 30 * 60_000) {
-        this.log(`[牧场] 状态: Lv.${ranchLevel} | 牧场币 ${ranchCoins} | 松果 ${pineCones} | 动物 ${animalCount}/${animalCap}`);
+        this.log(`[牧场] 状态: 牧场币 ${ranchCoins} | 松果 ${pineCones} | 动物 ${animalCount}/${animalCap}`);
         this.lastStatusKey = statusKey;
         this.lastStatusLogAt = Date.now();
       }

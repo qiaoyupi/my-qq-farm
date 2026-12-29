@@ -449,8 +449,8 @@ export class RestaurantActions {
     return listed;
   }
 
-  // 1.6 自动将主餐/配餐槽位中收益最低的菜品替换为更高收益/等级的已掌握菜品（先卖空库存再换菜，不浪费存货）
-  async autoSelectBestDishes(restaurant, overviewInput = null, holdSlotIds = null) {
+  // 1.6 自动将主餐/配餐槽位中收益最低的菜品替换为更高收益/等级的已掌握菜品（直接替换最优，每类每轮最多换 1 处）
+  async autoSelectBestDishes(restaurant, overviewInput = null) {
     const mainSlots = Array.isArray(restaurant?.dish_slots?.main_slot) ? restaurant.dish_slots.main_slot : [];
     const sideSlots = Array.isArray(restaurant?.dish_slots?.side_slot) ? restaurant.dish_slots.side_slot : [];
     const activeMain = mainSlots.filter((s) => s && s.unlocked !== false && num(s.slot_id) > 0 && num(s.dish_id) > 0);
@@ -513,11 +513,6 @@ export class RestaurantActions {
         || (best.reqLevel === curReqLevel && best.price > curPrice);
       if (!isStrictlyBetter) return;
 
-      // 对齐 qq-farm-bot-li(00733fc)：待换槽位仍有余量时先暂停补货，等卖空再换菜
-      if (num(target.remaining) > 0) {
-        if (holdSlotIds) holdSlotIds.add(num(target.slot_id));
-        return;
-      }
 
       await this.guard.waitAction();
       try {
@@ -542,14 +537,13 @@ export class RestaurantActions {
   }
 
   // 2. 自动补货（对齐 qq-farm-bot-li 6e42242：服务端 RestockDish(all) 会报 1000020，直接逐槽位补货）
-  async autoRestock(restaurant, thresholdPercent, skipSlotIds = null) {
+  async autoRestock(restaurant, thresholdPercent) {
     const slots = [
       ...(restaurant?.dish_slots?.main_slot || []),
       ...(restaurant?.dish_slots?.side_slot || []),
     ];
     const needSlots = slots.filter((slot) => {
       if (!slot || slot.unlocked === false || num(slot.dish_id) <= 0 || num(slot.slot_id) <= 0) return false;
-      if (skipSlotIds && skipSlotIds.has(num(slot.slot_id))) return false;
       const capacity = num(slot.capacity);
       const remaining = num(slot.remaining);
       return capacity > 0 && remaining <= Math.ceil((capacity * thresholdPercent) / 100);
@@ -2007,7 +2001,6 @@ export class RestaurantActions {
         } catch (e) { this.noteError('上菜/结账', e); }
       }
       if (CONFIG.farm.restaurantAutoRestock && !this.isBusyPaused()) {
-        const holdRestockSlotIds = new Set();
         try {
           const emptyCount = this.countEmptySlots(restaurant);
           if (emptyCount > 0) {
@@ -2016,12 +2009,12 @@ export class RestaurantActions {
           }
         } catch (e) { this.noteError('自动上架', e); }
         try {
-          const replaced = await this.autoSelectBestDishes(restaurant, await getRecipeOverviewOnce(), holdRestockSlotIds);
+          const replaced = await this.autoSelectBestDishes(restaurant, await getRecipeOverviewOnce());
           if (replaced > 0) { summary.push('换菜'); totalOps += replaced; }
         } catch (e) { this.noteError('自动换菜', e); }
         try {
           const threshold = Math.max(1, Math.min(100, Number(CONFIG.farm.restaurantRestockThresholdPercent || 50)));
-          const n = await this.autoRestock(restaurant, threshold, holdRestockSlotIds);
+          const n = await this.autoRestock(restaurant, threshold);
           if (n > 0) { summary.push('补货'); totalOps += n; }
         } catch (e) { this.noteError('补货', e); }
       }
@@ -2161,13 +2154,11 @@ export class RestaurantActions {
       if (summary.length > 0) {
         this.log('[餐厅] 批量处理完了');
       }
-      const level = num(restaurant?.profile?.level);
-      const decorLevel = num(restaurant?.score?.decor_level);
       const emptySlots = this.countEmptySlots(restaurant);
-      const statusKey = `${level}:${decorLevel}:${emptySlots}`;
+      const statusKey = `${emptySlots}`;
       if (statusKey !== this.lastStatusKey || Date.now() - this.lastStatusLogAt >= 30 * 60_000) {
         const balance = walletBalance !== null ? walletBalance : await this.getItemBalance(FOOD_COIN_ID);
-        this.log(`[餐厅] 状态: Lv.${level} | 装修 Lv.${decorLevel} | 美食金币 ${balance} | 空槽位 ${emptySlots}`);
+        this.log(`[餐厅] 状态: 美食金币 ${balance} | 空槽位 ${emptySlots}`);
         this.lastStatusKey = statusKey;
         this.lastStatusLogAt = Date.now();
       }
