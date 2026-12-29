@@ -48,6 +48,8 @@ export class FarmScheduler {
     this.lastRanchDoneAt = 0;
     this.lastPushWakeAt = 0;
     this.lastWakeLogAt = 0;
+    this.lastFarmStatusLogAt = 0;
+    this.lastFarmStatusKey = '';
     this.lastCodeRetry = { code: '', at: 0 };
 
     this.client.onKickout = (reason) => {
@@ -76,7 +78,7 @@ export class FarmScheduler {
       if (canQuickRetry) {
         this.lastCodeRetry = { code: currentCode, at: Date.now() };
         this.state = 'SLEEPING';
-        this.log(`长连接被动断开（${detail}），3 秒后先用原 code 快速重连试一次`, 'WARN');
+        this.log(`长连接被动断开（${detail}），稍后先用原 code 快速重连试一次`, 'WARN');
         this.scheduleNext(3000, '断线快速重连');
         return;
       }
@@ -360,7 +362,7 @@ export class FarmScheduler {
             opCount++;
             mutated = true;
           } catch (e) {
-            this.log(`[农田] 地块 #${l.id} 收获跳过: ${e.message}`, 'WARN');
+            this.log(`[农田] 收获跳过: ${e.message}`, 'WARN');
           }
         }
       }
@@ -402,7 +404,7 @@ export class FarmScheduler {
             opCount++;
             mutated = true;
           } catch (e) {
-            this.log(`[农田] 地块 #${l.id} 铲除跳过: ${e.message}`, 'WARN');
+            this.log(`[农田] 铲除跳过: ${e.message}`, 'WARN');
           }
         }
       }
@@ -566,6 +568,19 @@ export class FarmScheduler {
       }
     }
     this.nextFarmMatureAt = earliestMatureMs;
+    if (opCount > 0) {
+      this.log('[农田] 批量处理完了');
+    }
+    const farmLevel = Number(this.client.userInfo?.level || 0);
+    const farmGold = Number(this.client.userInfo?.gold || 0);
+    const unlockedLands = this.lastLandCount;
+    const emptyLandCount = lands.filter((l) => l.isEmpty).length;
+    const farmStatusKey = `${farmLevel}:${unlockedLands}:${emptyLandCount}`;
+    if (farmStatusKey !== this.lastFarmStatusKey || Date.now() - this.lastFarmStatusLogAt >= 30 * 60_000) {
+      this.log(`[农田] 状态: Lv.${farmLevel} | 金币 ${farmGold} | 地块 ${unlockedLands} | 空地 ${emptyLandCount}`);
+      this.lastFarmStatusKey = farmStatusKey;
+      this.lastFarmStatusLogAt = Date.now();
+    }
 
     return { lands, opCount, earliestMatureMs };
   }
@@ -664,7 +679,7 @@ export class FarmScheduler {
       } else if (typeof this.client.isGatewayHealthy === 'function' && !this.client.isGatewayHealthy()) {
         // 对齐源站 worker.ts isGatewayHealthyForBusiness：心跳漏拍或有旧包卡住时让路给心跳/ACE
         this.state = 'SLEEPING';
-        this.log('网关当前繁忙或心跳异常，本轮业务退避 15 秒让路给心跳与 ACE', 'WARN');
+        this.log('网关当前繁忙或心跳异常，本轮业务退避让路给心跳与 ACE', 'WARN');
         this.scheduleNext(15_000, '网关退避');
         return;
       }
@@ -712,7 +727,7 @@ export class FarmScheduler {
           this.lastRanchDoneAt = afterRanch;
           if (this.ranch.yielded) {
             this.nextRanchAt = afterRanch + 20_000;
-            this.log('[牧场] 本轮时间片已达上限，20 秒后继续剩余步骤');
+            this.log('[牧场] 本轮时间片已达上限，稍后继续剩余步骤');
           } else {
             const checkMinutes = Math.max(1, Number(CONFIG.farm.ranchCheckMinutes || 5));
             const pollAt = afterRanch + checkMinutes * 60_000 + randBetween(0, 15_000);
@@ -833,7 +848,7 @@ export class FarmScheduler {
         this.initialRunDone = true;
         this.lastWakeLogAt = nowDone;
         this.log(
-          `${isNight ? '[夜间低频] ' : ''}本轮巡查完成，下次唤醒: ${wakeTimeStr}（${reason}）`
+          `${isNight ? '[夜间低频] ' : ''}本轮巡查完成，等待下次唤醒（${reason}）`
         );
       }
       this.scheduleNext(waitMs, reason);
@@ -857,7 +872,7 @@ export class FarmScheduler {
       }
       const backoff = this.guard.getBackoffMs();
       this.state = 'SLEEPING';
-      this.log(`普通异常，${Math.round(backoff / 1000)} 秒后退避重试`, 'WARN');
+      this.log('普通异常，稍后退避重试', 'WARN');
       this.scheduleNext(backoff, '异常退避重试');
     }
   }

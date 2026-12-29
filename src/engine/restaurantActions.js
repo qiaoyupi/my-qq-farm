@@ -24,6 +24,7 @@ const PLACEMENT_BACKOFF_MS = 10 * 60_000;
 const STUDY_BLOCK_MS = 6 * 60 * 60_000;
 const MAX_BUILD_ROUNDS = 6;
 const MAX_ORDER_POLL_ROUNDS = 3;
+const MAX_STUDY_SLOTS = 3;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -34,6 +35,18 @@ function num(v) {
   return Number.isFinite(n) ? n : 0;
 }
 
+function validInt64Id(v) {
+  if (v == null) return '';
+  if (typeof v === 'number' && !Number.isSafeInteger(v)) return '';
+  const text = typeof v === 'object' && typeof v.toString === 'function' ? v.toString() : String(v);
+  if (!/^[1-9][0-9]{0,18}$/.test(text)) return '';
+  try {
+    return BigInt(text) <= 9223372036854775807n ? text : '';
+  } catch {
+    return '';
+  }
+}
+
 function todayKey() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -42,6 +55,11 @@ function todayKey() {
 function isBusyError(error) {
   const text = String(error?.message || error || '');
   return text.includes('1020002') || text.includes('网络繁忙') || text.includes('请稍候再试');
+}
+
+function isFriendRestaurantRefusedError(error) {
+  const text = String(error?.message || error || '');
+  return /1054003|1005030|1054102|餐厅未创建|非双方同玩好友|非双向好友|已拉黑/.test(text);
 }
 
 function loadJson(relPath) {
@@ -233,6 +251,8 @@ export class RestaurantActions {
     this.failedPlacementSlots = new Map();
     this.blockedResearch = new Map();
     this.studyBlocked = new Map();
+    this.friendVisitBlocked = new Map();
+    this.lastKnownLevel = 0;
     this.blockedShopGoods = new Map();
     this.blockedSkins = new Map();
     this.blockedMallGoods = new Map();
@@ -255,7 +275,7 @@ export class RestaurantActions {
       this.busyUntil = Math.max(this.busyUntil, Date.now() + BUSY_PAUSE_MS);
       if (Date.now() - this.busyLoggedAt >= BUSY_LOG_GAP_MS) {
         this.busyLoggedAt = Date.now();
-        this.log('[餐厅] 游戏服务器繁忙(1020002)，暂停餐厅操作 30 秒', 'WARN');
+        this.log('[餐厅] 游戏服务器繁忙，暂停餐厅操作', 'WARN');
       }
       return;
     }
@@ -418,7 +438,6 @@ export class RestaurantActions {
             slot.remaining = num(reply.slot.remaining);
           }
           listed += 1;
-          this.log(`[餐厅] 自动上架${label}：${chosen.dish.name}（槽位 #${num(slot.slot_id)}）`);
         } catch (e) {
           this.noteError(`自动上架 ${chosen.dish.name}`, e);
         }
@@ -430,8 +449,8 @@ export class RestaurantActions {
     return listed;
   }
 
-  // 1.6 自动将主餐/配餐槽位中收益最低的菜品替换为更高收益/等级的已掌握菜品（每类每轮最多换 1 处，幂等）
-  async autoSelectBestDishes(restaurant, overviewInput = null) {
+  // 1.6 自动将主餐/配餐槽位中收益最低的菜品替换为更高收益/等级的已掌握菜品（先卖空库存再换菜，不浪费存货）
+  async autoSelectBestDishes(restaurant, overviewInput = null, holdSlotIds = null) {
     const mainSlots = Array.isArray(restaurant?.dish_slots?.main_slot) ? restaurant.dish_slots.main_slot : [];
     const sideSlots = Array.isArray(restaurant?.dish_slots?.side_slot) ? restaurant.dish_slots.side_slot : [];
     const activeMain = mainSlots.filter((s) => s && s.unlocked !== false && num(s.slot_id) > 0 && num(s.dish_id) > 0);
@@ -494,20 +513,24 @@ export class RestaurantActions {
         || (best.reqLevel === curReqLevel && best.price > curPrice);
       if (!isStrictlyBetter) return;
 
+      // 对齐 qq-farm-bot-li(00733fc)：待换槽位仍有余量时先暂停补货，等卖空再换菜
+      if (num(target.remaining) > 0) {
+        if (holdSlotIds) holdSlotIds.add(num(target.slot_id));
+        return;
+      }
+
       await this.guard.waitAction();
       try {
         const reply = await this.rpc('RestaurantRecipeService', 'ReplaceDish', {
           slot_id: num(target.slot_id),
           dish_id: best.dishId,
         });
-        const oldName = curDish?.name || `菜品#${curDishId}`;
         target.dish_id = best.dishId;
         if (reply?.slot) {
           if (num(reply.slot.capacity) > 0) target.capacity = num(reply.slot.capacity);
           target.remaining = num(reply.slot.remaining);
         }
         replaced += 1;
-        this.log(`[餐厅] 自动换菜（${targetType}）：${oldName}→${best.dish.name}（槽位 #${num(target.slot_id)}）`);
       } catch (e) {
         this.noteError(`自动换菜 ${best.dish.name}`, e);
       }
@@ -519,13 +542,14 @@ export class RestaurantActions {
   }
 
   // 2. 自动补货（对齐 qq-farm-bot-li 6e42242：服务端 RestockDish(all) 会报 1000020，直接逐槽位补货）
-  async autoRestock(restaurant, thresholdPercent) {
+  async autoRestock(restaurant, thresholdPercent, skipSlotIds = null) {
     const slots = [
       ...(restaurant?.dish_slots?.main_slot || []),
       ...(restaurant?.dish_slots?.side_slot || []),
     ];
     const needSlots = slots.filter((slot) => {
       if (!slot || slot.unlocked === false || num(slot.dish_id) <= 0 || num(slot.slot_id) <= 0) return false;
+      if (skipSlotIds && skipSlotIds.has(num(slot.slot_id))) return false;
       const capacity = num(slot.capacity);
       const remaining = num(slot.remaining);
       return capacity > 0 && remaining <= Math.ceil((capacity * thresholdPercent) / 100);
@@ -584,7 +608,6 @@ export class RestaurantActions {
         const msg = String(e?.message || e || '');
         if (msg.includes('1054208') || msg.includes('请先试配成功')) {
           this.blockedResearch.set(dishId, now + 6 * 60 * 60_000);
-          this.log(`[餐厅] ${dish.name} 需先试配成功，6 小时内跳过自动研发`);
           continue;
         }
         if (!isBusyError(e)) this.blockedResearch.set(dishId, now + 10 * 60_000);
@@ -594,42 +617,62 @@ export class RestaurantActions {
     return '';
   }
 
-  // 4. 自动好友偷师（先结算召回已完成偷师，同一轮继续派往下一位可偷师好友，优先熟练度缺口最大的菜品）
-  async autoStudy(friendsInput = null) {
+  // 4. 自动好友偷师（支持最多 3 个并发偷师位，先召回已完成，再按菜品等级与学费校验续派）
+  async autoStudy(friendsInput = null, restaurantLevelInput = 0) {
     const dispatchReply = await this.rpc('RestaurantStudyService', 'GetStudyDispatches', {});
     const records = Array.isArray(dispatchReply?.records) ? dispatchReply.records : [];
-    if (records.some((r) => num(r.state) === 1)) return '';
 
-    let recalled = false;
-    const done = records.find((r) => num(r.state) === 2);
-    if (done) {
+    let recalledCount = 0;
+    const recalledIds = new Set();
+    const doneRecords = records.filter((r) => num(r.state) === 2).slice(0, MAX_STUDY_SLOTS);
+    for (const done of doneRecords) {
+      if (this.isBusyPaused()) break;
+      const dispatchId = validInt64Id(done.dispatch_id);
+      if (!dispatchId) continue;
       await this.guard.waitAction();
       try {
-        await this.rpc('RestaurantStudyService', 'PayStudyTuition', { dispatch_id: done.dispatch_id });
+        await this.rpc('RestaurantStudyService', 'PayStudyTuition', { dispatch_id: dispatchId });
       } catch {
         // 无需支付或已支付
       }
       await this.guard.waitAction();
       try {
-        await this.rpc('RestaurantStudyService', 'RecallStudy', { dispatch_id: done.dispatch_id });
-        recalled = true;
+        await this.rpc('RestaurantStudyService', 'RecallStudy', { dispatch_id: dispatchId });
+        recalledIds.add(dispatchId);
+        recalledCount += 1;
       } catch (e) {
         this.noteError('召回偷师', e);
-        return '';
       }
     }
 
+    const activeRecords = records.filter((r) => {
+      const state = num(r.state);
+      if (state !== 1 && state !== 2) return false;
+      const dispatchId = validInt64Id(r.dispatch_id);
+      return !(dispatchId && recalledIds.has(dispatchId));
+    });
+    let activeCount = activeRecords.length;
+    if (activeCount >= MAX_STUDY_SLOTS) {
+      return recalledCount > 0 ? '完成偷师' : '';
+    }
+
+    const activeDishIds = new Set(activeRecords.map((r) => num(r.dish_id)).filter((id) => id > 0));
+    const restaurantLevel = restaurantLevelInput > 0 ? restaurantLevelInput : this.lastKnownLevel;
+    let foodCoinBalance = await this.getItemBalance(FOOD_COIN_ID);
+
     const friends = Array.isArray(friendsInput) ? friendsInput : await this.getFilteredFriends();
     const now = Date.now();
+    const dispatchedNames = [];
+
     for (const friend of friends) {
-      if (this.isBusyPaused()) break;
+      if (this.isBusyPaused() || activeCount >= MAX_STUDY_SLOTS) break;
       if (!friend?.restaurant?.study?.can_study) continue;
       const hostGid = num(friend.gid);
       if (!hostGid) continue;
-      if ((this.studyBlocked.get(hostGid) || 0) > now) continue;
+      if ((this.studyBlocked.get(hostGid) || 0) > now || (this.friendVisitBlocked.get(hostGid) || 0) > now) continue;
 
       try {
-        const dispatchedDishName = await this.withFriendRestaurant(hostGid, async () => {
+        const result = await this.withFriendRestaurant(hostGid, async () => {
           await this.guard.waitAction();
           const candReply = await this.rpc('RestaurantStudyService', 'GetStudyCandidates', {
             host_gid: hostGid,
@@ -637,37 +680,64 @@ export class RestaurantActions {
           });
           const candidates = Array.isArray(candReply?.candidates) ? candReply.candidates : [];
           const cand = candidates
-            .filter((r) => num(r.dish_id) > 0 && num(r.total_proficiency) < num(r.proficiency_cap))
+            .filter((r) => {
+              const dishId = num(r.dish_id);
+              if (dishId <= 0 || activeDishIds.has(dishId)) return false;
+              if (num(r.total_proficiency) >= num(r.proficiency_cap)) return false;
+              const dish = TABLES.dishMap.get(dishId);
+              if (restaurantLevel > 0 && dish) {
+                const reqLevel = parseCondition(dish.cond).restaurantLevel;
+                if (reqLevel > restaurantLevel) return false;
+              }
+              const tuition = r.preview?.max_tuition;
+              const tuitionCount = num(tuition?.count);
+              if (tuitionCount > 0) {
+                const tuitionId = num(tuition?.id);
+                if (tuitionId !== FOOD_COIN_ID || tuitionCount > foodCoinBalance) return false;
+              }
+              return true;
+            })
             .sort(
               (a, b) =>
                 (num(b.proficiency_cap) - num(b.total_proficiency)) -
                 (num(a.proficiency_cap) - num(a.total_proficiency))
             )[0];
-          if (!cand) return '';
+          if (!cand) return null;
+          const dishId = num(cand.dish_id);
+          const tuitionCost = num(cand.preview?.max_tuition?.count);
           await this.guard.waitAction();
           await this.rpc('RestaurantStudyService', 'DispatchStudy', {
             host_gid: hostGid,
-            dish_id: num(cand.dish_id),
+            dish_id: dishId,
             host_type: 0,
           });
-          return TABLES.dishMap.get(num(cand.dish_id))?.name || `菜品#${num(cand.dish_id)}`;
+          return {
+            dishId,
+            tuitionCost,
+            name: TABLES.dishMap.get(dishId)?.name || `菜品#${dishId}`,
+          };
         });
-        if (!dispatchedDishName) continue;
-        this.log(`[餐厅] 开始偷师：${dispatchedDishName}（${friend.name || hostGid}）`);
-        return recalled ? `召回并续派 ${dispatchedDishName}` : dispatchedDishName;
+        if (!result) continue;
+        activeCount += 1;
+        activeDishIds.add(result.dishId);
+        if (result.tuitionCost > 0) foodCoinBalance = Math.max(0, foodCoinBalance - result.tuitionCost);
+        dispatchedNames.push(result.name);
       } catch (e) {
-        const msg = String(e?.message || e || '');
-        if (msg.includes('1054102') || msg.includes('非双向好友') || msg.includes('已拉黑')) {
+        if (isFriendRestaurantRefusedError(e)) {
+          this.friendVisitBlocked.set(hostGid, Date.now() + STUDY_BLOCK_MS);
           this.studyBlocked.set(hostGid, Date.now() + STUDY_BLOCK_MS);
           continue;
         }
         this.noteError('偷师', e);
       }
     }
-    return recalled ? '完成偷师' : '';
+    if (dispatchedNames.length > 0) {
+      return recalledCount > 0 ? `召回并续派 ${dispatchedNames.join('、')}` : dispatchedNames.join('、');
+    }
+    return recalledCount > 0 ? '完成偷师' : '';
   }
 
-  // 5. 自动领取兼职工资 + 雇佣记录奖励
+  // 5. 自动领取兼职工资 + 雇佣记录奖励（使用 64 位整数字符串防精度丢失）
   async autoStaffClaim() {
     let claimed = 0;
     const reply = await this.rpc(
@@ -679,8 +749,9 @@ export class RestaurantActions {
     );
     const active = reply?.employee_state?.active || [];
     const wageIds = active
-      .filter((r) => num(r.status) === 2 && num(r.employment_id) > 0)
-      .map((r) => num(r.employment_id));
+      .filter((r) => num(r.status) === 2)
+      .map((r) => validInt64Id(r.employment_id))
+      .filter(Boolean);
     if (wageIds.length > 0) {
       await this.guard.waitAction();
       await this.rpc(
@@ -702,8 +773,9 @@ export class RestaurantActions {
         'GetEmploymentRecordsResponse'
       );
       const rewardIds = (recReply?.records || [])
-        .filter((r) => num(r.employment_id) > 0 && num(r.claimed_at) === 0 && (r.claimable_rewards || []).length > 0)
-        .map((r) => num(r.employment_id));
+        .filter((r) => num(r.claimed_at) === 0 && (r.claimable_rewards || []).length > 0)
+        .map((r) => validInt64Id(r.employment_id))
+        .filter(Boolean);
       if (rewardIds.length > 0) {
         await this.guard.waitAction();
         await this.rpc(
@@ -759,9 +831,11 @@ export class RestaurantActions {
   async autoFriendSocial(friendsInput = null) {
     const friends = Array.isArray(friendsInput) ? friendsInput : await this.getFilteredFriends();
     const maxPerRound = Math.max(1, Number(CONFIG.farm.friendRestaurantMaxPerRound || 8));
+    const now = Date.now();
     const candidates = friends.filter((f) => {
       const hostGid = num(f?.gid);
       if (!hostGid || hostGid === num(this.client.gid)) return false;
+      if ((this.friendVisitBlocked.get(hostGid) || 0) > now) return false;
       const social = f?.restaurant?.social;
       return Boolean(social && (social.can_mooch || social.can_clean_trash));
     });
@@ -820,6 +894,10 @@ export class RestaurantActions {
           }
         });
       } catch (e) {
+        if (isFriendRestaurantRefusedError(e)) {
+          this.friendVisitBlocked.set(hostGid, Date.now() + STUDY_BLOCK_MS);
+          continue;
+        }
         this.noteError(`进入好友餐厅(${friend.name || hostGid})`, e);
       }
     }
@@ -873,7 +951,7 @@ export class RestaurantActions {
     }
 
     await this.guard.waitAction();
-    await this.rpc(
+    const reply = await this.rpc(
       'RestaurantStaffService',
       'HireStaff',
       {
@@ -891,6 +969,11 @@ export class RestaurantActions {
       'HireStaffRequest',
       'HireStaffResponse'
     );
+    const firstResult = Array.isArray(reply?.results) ? reply.results[0] : null;
+    if (firstResult && num(firstResult.code) > 0) {
+      this.noteError('雇佣员工', new Error(`雇佣失败(code=${num(firstResult.code)})`));
+      return 0;
+    }
     return 1;
   }
 
@@ -1275,7 +1358,6 @@ export class RestaurantActions {
           if (rewards.length > 0) {
             claimed += rewards.length;
             handled = true;
-            this.log(`[餐厅] 领取餐厅每日分享奖励 x${rewards.length}`);
           }
         } catch (e) {
           const msg = String(e?.message || e || '');
@@ -1306,7 +1388,6 @@ export class RestaurantActions {
           try {
             await this.client.call(MALL_SVC, 'Purchase', { goods_id: gid, count: 1 });
             claimed += 1;
-            this.log(`[餐厅] 领取分享礼包：${g.name || gid}`);
           } catch (e) {
             this.noteError(`分享礼包(${g.name || gid})`, e);
           }
@@ -1412,7 +1493,7 @@ export class RestaurantActions {
         if (res?.success === true) {
           spendable -= c.unitPrice;
           bought += 1;
-          this.log(`[餐厅] 点券购买装扮：${c.name}（-${c.unitPrice} 点券，剩余可花 ${spendable}）`);
+          this.log(`[餐厅] 点券购买装扮：${c.name}`);
         } else {
           this.blockedMallGoods.set(c.gid, now + 30 * 60_000);
         }
@@ -1562,7 +1643,7 @@ export class RestaurantActions {
           occupied.add(`${p.x}:${p.y}`);
           placedCount += 1;
           placedThis = true;
-          this.log(`[餐厅] 自动摆放桌椅 (${p.x},${p.y})`);
+          this.log('[餐厅] 自动摆放桌椅');
           break;
         } catch (error) {
           if (isBusyError(error)) {
@@ -1578,7 +1659,6 @@ export class RestaurantActions {
         if (attempts < MAX_PLACE_ATTEMPTS) {
           this.placementBlockedUntil = Date.now() + PLACEMENT_BACKOFF_MS;
           const reason = lastError ? `，原因: ${lastError}` : '';
-          this.log(`[餐厅] 自动摆放未找到服务端接受的桌位（本轮探测 ${attempts} 次${reason}），10 分钟后再试`);
         }
         break;
       }
@@ -1629,7 +1709,7 @@ export class RestaurantActions {
             ref.item.skin = { skin_id: ref.skinId };
           }
           totalApplied += updated.length;
-          this.log(`[餐厅] 自动应用最高装扮分皮肤 x${updated.length}`);
+          this.log('[餐厅] 自动应用最高装扮分皮肤');
         } catch (error) {
           this.noteError('自动换肤', error);
           if (this.isBusyPaused()) return totalApplied;
@@ -1686,10 +1766,10 @@ export class RestaurantActions {
           unlocked.add(skinId);
           totalApplied += 1;
           const costParts = [];
-          if (coinCost > 0) costParts.push(`-${coinCost} 美食金币`);
-          if (voucherCost > 0) costParts.push(`-${voucherCost} 点券`);
-          const costNote = costParts.length ? `，${costParts.join('，')}` : '';
-          this.log(`[餐厅] 解锁并应用最高装扮分皮肤 #${skinId}（装扮分 ${num(skin.score)}${costNote}）`);
+          if (coinCost > 0) costParts.push('美食金币');
+          if (voucherCost > 0) costParts.push('点券');
+          const costNote = costParts.length ? `（使用${costParts.join('、')}）` : '';
+          this.log(`[餐厅] 解锁并应用最高装扮分皮肤${costNote}`);
           return totalApplied;
         } catch (error) {
           if (isBusyError(error)) {
@@ -1718,7 +1798,7 @@ export class RestaurantActions {
                 unlocked.add(skinId);
                 totalApplied += 1;
                 const unitLabel = currencyId === VOUCHER_ID ? '点券' : '美食金币';
-                this.log(`[餐厅] 购买并应用最高装扮分皮肤 #${skinId}（装扮分 ${num(skin.score)}，-${price} ${unitLabel}）`);
+                this.log(`[餐厅] 购买并应用最高装扮分皮肤（使用${unitLabel}）`);
                 return totalApplied;
               }
             } catch (fallbackError) {
@@ -1774,7 +1854,7 @@ export class RestaurantActions {
         });
         if (currencyId === FOOD_COIN_ID) wallet.balance = Math.max(0, wallet.balance - price);
         const unitLabel = currencyId === VOUCHER_ID ? '点券' : '美食金币';
-        this.log(`[餐厅] 自动购买桌椅 ${row.name || cfg.furniture_type}（-${price} ${unitLabel}）`);
+        this.log(`[餐厅] 自动购买桌椅：${row.name || cfg.furniture_type}（使用${unitLabel}）`);
         return 1;
       } catch (error) {
         const msg = String(error?.message || error || '');
@@ -1821,9 +1901,9 @@ export class RestaurantActions {
             this.placementBlockedUntil = 0;
             this.failedPlacementSlots.clear();
             const costParts = [];
-            if (coinCost > 0) costParts.push(`-${coinCost} 美食金币`);
-            if (voucherCost > 0) costParts.push(`-${voucherCost} 点券`);
-            this.log(`[餐厅] 自动扩建餐厅 ×${size}${costParts.length ? `（${costParts.join('，')}）` : ''}`);
+            if (coinCost > 0) costParts.push('美食金币');
+            if (voucherCost > 0) costParts.push('点券');
+            this.log(`[餐厅] 自动扩建餐厅${costParts.length ? `（使用${costParts.join('、')}）` : ''}`);
             return 1;
           } catch (error) {
             if (isBusyError(error)) {
@@ -1868,9 +1948,9 @@ export class RestaurantActions {
         wallet.balance = Math.max(0, wallet.balance - coinCost);
         item.level = num(reply?.furniture?.level) || nextLv;
         const costParts = [];
-        if (coinCost > 0) costParts.push(`-${coinCost} 美食金币`);
-        if (voucherCost > 0) costParts.push(`-${voucherCost} 点券`);
-        this.log(`[餐厅] 自动升级家具：${cfg.furniture_type} Lv.${curLv}→${nextLv}${costParts.length ? `（${costParts.join('，')}）` : ''}`);
+        if (coinCost > 0) costParts.push('美食金币');
+        if (voucherCost > 0) costParts.push('点券');
+        this.log(`[餐厅] 自动升级家具：${cfg.furniture_type}${costParts.length ? `（使用${costParts.join('、')}）` : ''}`);
         return 1;
       } catch (error) {
         if (isBusyError(error)) {
@@ -1905,6 +1985,7 @@ export class RestaurantActions {
         restaurant = reply?.restaurant || null;
       }
       if (!restaurant) return 0;
+      if (num(restaurant?.profile?.level) > 0) this.lastKnownLevel = num(restaurant.profile.level);
 
       const summary = [];
       let cachedRecipeOverview = null;
@@ -1919,90 +2000,91 @@ export class RestaurantActions {
         try {
           const n = await this.autoOrders(restaurant);
           if (n > 0) {
-            summary.push(`上菜/结账 ${n}`);
+            summary.push('上菜/结账');
             totalOps += n;
             initialOrderActivity = true;
           }
         } catch (e) { this.noteError('上菜/结账', e); }
       }
       if (CONFIG.farm.restaurantAutoRestock && !this.isBusyPaused()) {
+        const holdRestockSlotIds = new Set();
         try {
           const emptyCount = this.countEmptySlots(restaurant);
           if (emptyCount > 0) {
             const listed = await this.autoListEmptySlots(restaurant, await getRecipeOverviewOnce());
-            if (listed > 0) { summary.push(`上架 ${listed}`); totalOps += listed; }
+            if (listed > 0) { summary.push('上架'); totalOps += listed; }
           }
         } catch (e) { this.noteError('自动上架', e); }
         try {
-          const replaced = await this.autoSelectBestDishes(restaurant, await getRecipeOverviewOnce());
-          if (replaced > 0) { summary.push(`换菜 ${replaced}`); totalOps += replaced; }
+          const replaced = await this.autoSelectBestDishes(restaurant, await getRecipeOverviewOnce(), holdRestockSlotIds);
+          if (replaced > 0) { summary.push('换菜'); totalOps += replaced; }
         } catch (e) { this.noteError('自动换菜', e); }
         try {
           const threshold = Math.max(1, Math.min(100, Number(CONFIG.farm.restaurantRestockThresholdPercent || 50)));
-          const n = await this.autoRestock(restaurant, threshold);
-          if (n > 0) { summary.push(`补货 ${n}`); totalOps += n; }
+          const n = await this.autoRestock(restaurant, threshold, holdRestockSlotIds);
+          if (n > 0) { summary.push('补货'); totalOps += n; }
         } catch (e) { this.noteError('补货', e); }
       }
       if (CONFIG.farm.restaurantAutoResearch && !this.isBusyPaused()) {
         try {
           const name = await this.autoResearch(await getRecipeOverviewOnce());
-          if (name) { summary.push(`研发 ${name}`); totalOps += 1; }
+          if (name) { summary.push(`研发${name}`); totalOps += 1; }
         } catch (e) { this.noteError('研发', e); }
       }
 
       if (CONFIG.farm.restaurantAutoSocial && !this.isBusyPaused()) {
         try {
           const n = await this.autoCleanOwn(restaurant);
-          if (n > 0) { summary.push(`清自家垃圾/道具 ${n}`); totalOps += n; }
+          if (n > 0) { summary.push('清自家垃圾/道具'); totalOps += n; }
         } catch (e) { this.noteError('清理自家', e); }
       }
       if (CONFIG.farm.restaurantAutoStaffClaim && !this.isBusyPaused()) {
         try {
           const n = await this.autoStaffClaim();
-          if (n > 0) { summary.push(`领兼职工资 ${n}`); totalOps += n; }
+          if (n > 0) { summary.push('领兼职工资'); totalOps += n; }
         } catch (e) { this.noteError('领兼职工资', e); }
       }
       if (CONFIG.farm.restaurantAutoHire && !this.isBusyPaused()) {
         try {
           const n = await this.autoHire();
-          if (n > 0) { summary.push(`雇佣员工 ${n}`); totalOps += n; }
+          if (n > 0) { summary.push('雇佣员工'); totalOps += n; }
         } catch (e) { this.noteError('雇佣员工', e); }
       }
       if (CONFIG.farm.restaurantAutoUseTakeout && !this.isBusyPaused()) {
         try {
           const n = await this.autoUseTakeout();
-          if (n > 0) { summary.push(`使用外卖 x${n}`); totalOps += n; }
+          if (n > 0) { summary.push('使用外卖'); totalOps += n; }
         } catch (e) { this.noteError('使用外卖', e); }
       }
       if (CONFIG.farm.restaurantEventClaim && !this.isBusyPaused()) {
         try {
           const n = await this.claimEvents();
-          if (n > 0) { summary.push(`活动领奖 ${n}`); totalOps += n; }
+          if (n > 0) { summary.push('活动领奖'); totalOps += n; }
         } catch (e) { this.noteError('活动领奖', e); }
       }
       if (CONFIG.farm.restaurantAutoTasks && !this.isBusyPaused()) {
         try {
           const n = await this.claimTasks();
-          if (n > 0) { summary.push(`任务领奖 ${n}`); totalOps += n; }
+          if (n > 0) { summary.push('任务领奖'); totalOps += n; }
         } catch (e) { this.noteError('任务领奖', e); }
       }
       if (CONFIG.farm.restaurantAutoDailyGift && !this.isBusyPaused()) {
         try {
           const n = await this.claimDailyGift();
-          if (n > 0) { summary.push(`每日礼包 ${n}`); totalOps += n; }
+          if (n > 0) { summary.push('每日礼包'); totalOps += n; }
         } catch (e) { this.noteError('每日礼包', e); }
       }
       if (CONFIG.farm.restaurantAutoShare && !this.isBusyPaused()) {
         try {
           const n = await this.claimShareGift();
-          if (n > 0) { summary.push(`分享礼包 ${n}`); totalOps += n; }
+          if (n > 0) { summary.push('分享礼包'); totalOps += n; }
         } catch (e) { this.noteError('分享礼包', e); }
       }
 
       if (CONFIG.farm.restaurantAutoBuyVoucherDecor && !this.isBusyPaused()) {
         try {
           const n = await this.autoBuyVoucherDecor();
-          if (n > 0) { summary.push(`点券购装扮 ${n}`); totalOps += n; }
+          if (n > 0) { summary.push('点券购装扮'); totalOps += n; }
         } catch (e) { this.noteError('点券购装扮', e); }
       }
 
@@ -2045,7 +2127,7 @@ export class RestaurantActions {
           }
           walletBalance = wallet.balance;
           if (buildCount > 0) {
-            summary.push(`装修推进 ${buildCount}`);
+            summary.push('装修推进');
             totalOps += buildCount;
           }
         } catch (e) {
@@ -2073,11 +2155,11 @@ export class RestaurantActions {
             break;
           }
         }
-        if (extraOrders > 0) summary.push(`复查上菜/结账 ${extraOrders}`);
+        if (extraOrders > 0) summary.push('复查上菜/结账');
       }
 
       if (summary.length > 0) {
-        this.log(`[餐厅] 本轮处理完成: ${summary.join('、')}`);
+        this.log('[餐厅] 批量处理完了');
       }
       const level = num(restaurant?.profile?.level);
       const decorLevel = num(restaurant?.score?.decor_level);
@@ -2110,15 +2192,26 @@ export class RestaurantActions {
     let entered = false;
     let totalOps = 0;
     try {
-      await this.client.switchScene(3);
+      const sceneReply = await this.client.switchScene(3);
       entered = true;
+      let restaurantLevel = this.lastKnownLevel;
+      if (sceneReply?.restaurant_scene_ext_data) {
+        const ExtType = this.client.tryLookup('gamepb.globalscenepb.RestaurantSceneExtData');
+        if (ExtType) {
+          const lv = num(ExtType.decode(sceneReply.restaurant_scene_ext_data)?.restaurant?.profile?.level);
+          if (lv > 0) {
+            restaurantLevel = lv;
+            this.lastKnownLevel = lv;
+          }
+        }
+      }
 
       const friends = await this.getFilteredFriends();
       const summary = [];
 
       if (CONFIG.farm.restaurantAutoStudy && !this.isBusyPaused()) {
         try {
-          const studyRes = await this.autoStudy(friends);
+          const studyRes = await this.autoStudy(friends, restaurantLevel);
           if (studyRes) {
             summary.push(`偷师(${studyRes})`);
             totalOps += 1;
@@ -2130,19 +2223,15 @@ export class RestaurantActions {
 
       if (CONFIG.farm.restaurantAutoSocial && !this.isBusyPaused()) {
         try {
-          const { visited, mooched, helped } = await this.autoFriendSocial(friends);
-          if (mooched > 0) { summary.push(`蹭饭 ${mooched} 家`); totalOps += mooched; }
-          if (helped > 0) { summary.push(`帮清垃圾 ${helped} 家`); totalOps += helped; }
-          if (summary.length > 0 && visited > 0) {
-            this.log(`[好友餐厅] 巡查 ${visited} 家完成: ${summary.join('，')}`);
-          } else if (summary.length > 0) {
-            this.log(`[好友餐厅] 巡查完成: ${summary.join('，')}`);
-          }
+          const { mooched, helped } = await this.autoFriendSocial(friends);
+          if (mooched > 0) { totalOps += mooched; }
+          if (helped > 0) { totalOps += helped; }
         } catch (e) {
           this.noteError('好友餐厅互动', e);
         }
-      } else if (summary.length > 0) {
-        this.log(`[好友餐厅] 巡查完成: ${summary.join('，')}`);
+      }
+      if (totalOps > 0) {
+        this.log('[好友餐厅] 餐厅巡查完');
       }
     } catch (e) {
       this.noteError('好友餐厅巡查', e);

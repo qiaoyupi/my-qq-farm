@@ -76,7 +76,7 @@ export class FarmActions {
     const lastLogged = this.fertilizerEmptyLoggedAt.get(id) || 0;
     if (now - lastLogged >= 2 * 60 * 60 * 1000) {
       this.fertilizerEmptyLoggedAt.set(id, now);
-      console.log(`[Action] ${label}容器已空，暂缓${actionText}（补充后自动恢复，2 小时内不再重复提示）`);
+      console.log(`[Action] ${label}容器已空，暂缓${actionText}（补充后自动恢复）`);
     }
   }
 
@@ -282,7 +282,6 @@ export class FarmActions {
       host_gid: this.client.gid || 0,
       is_all: ids.length > 1,
     });
-    console.log(`[Action] 收获地块 ${ids.length > 1 ? `(${ids.length} 块)` : `#${ids[0]}`}`);
     return rep;
   }
 
@@ -292,7 +291,6 @@ export class FarmActions {
     const rep = await this.client.call(PLANT_SVC, 'RemovePlant', {
       land_ids: ids,
     });
-    console.log(`[Action] 铲除枯萎地块 ${ids.length > 1 ? `(${ids.length} 块)` : `#${ids[0]}`}`);
     return rep;
   }
 
@@ -431,19 +429,11 @@ export class FarmActions {
         } catch (e) {
           failedSeedIds.add(seed.seedId);
           emit(
-            `[农田] 背包种子 ${seed.name}(ID=${seed.seedId}) 种植失败，本轮跳过并尝试下一种: ${e.message}`,
+            `[农田] 背包种子${seed.name}种植失败，本轮跳过并尝试下一种: ${e.message}`,
             'WARN'
           );
           break;
         }
-      }
-      if (batchPlantedIds.length > 0) {
-        const sizeTag = seed.plantSize > 1 ? ` ${seed.plantSize}x${seed.plantSize}` : '';
-        console.log(
-          batchPlantedIds.length > 1
-            ? `[Action] 批量种植${sizeTag} ${batchPlantedIds.length} 块地 (${seed.name} / ID=${seed.seedId})`
-            : `[Action] 种植${sizeTag}地块 #${batchPlantedIds[0]} (${seed.name} / ID=${seed.seedId})`
-        );
       }
     }
 
@@ -518,7 +508,6 @@ export class FarmActions {
           if (this.client.userInfo && gold > 0) {
             this.client.userInfo.gold = Math.max(0, gold - target.unitPrice * buyNum);
           }
-          console.log(`[Action] 商店购买种子: ${getSeedName(target.seedId)} (ID=${target.seedId}) x${buyNum}`);
 
           const batchPlantedIds = [];
           for (const layout of layouts) {
@@ -542,13 +531,6 @@ export class FarmActions {
               emit(`[农田] 商店种子 ${getSeedName(target.seedId)} 种植跳过: ${e.message}`, 'WARN');
               break;
             }
-          }
-          if (batchPlantedIds.length > 0) {
-            console.log(
-              batchPlantedIds.length > 1
-                ? `[Action] 批量种植 ${batchPlantedIds.length} 块地 (${getSeedName(target.seedId)} / ID=${target.seedId})`
-                : `[Action] 种植地块 #${batchPlantedIds[0]} (${getSeedName(target.seedId)} / ID=${target.seedId})`
-            );
           }
         }
       } catch (e) {
@@ -600,7 +582,6 @@ export class FarmActions {
         this.fertilizerEmptyUntil.delete(Number(fertilizerId));
         this.fertilizerEmptyLoggedAt.delete(Number(fertilizerId));
         appliedTypes += 1;
-        console.log(`[Action] 一键批量施${label} (${ids.length} 块)`);
       } catch (e) {
         const msg = String(e?.message || '');
         if (msg.includes('1000019') || msg.includes('容器不足') || msg.includes('容器为空')) {
@@ -621,7 +602,6 @@ export class FarmActions {
                 });
                 this.fertilizerEmptyUntil.delete(Number(fertilizerId));
                 appliedTypes += 1;
-                console.log(`[Action] 重试一键批量施${label} (${retryIds.length} 块)`);
               }
             } catch {}
           }
@@ -716,9 +696,6 @@ export class FarmActions {
         }
       }
     }
-    if (rounds > 0) {
-      console.log(`[Action] 一键批量有机催熟完成（共 ${rounds} 轮批量施肥）`);
-    }
     return rounds;
   }
 
@@ -727,7 +704,6 @@ export class FarmActions {
     let careOps = 0;
     if (waterIds.length > 0) {
       await this.client.call(PLANT_SVC, 'WaterLand', { land_ids: waterIds, host_gid: hostGid });
-      console.log(`[Action] 批量浇水 (${waterIds.length} 块)`);
       careOps += waterIds.length;
     }
     let farmIds = Array.from(new Set([...weedIds, ...insectIds]));
@@ -745,21 +721,14 @@ export class FarmActions {
           field_4: 0,
           social_event_item_ids: socialEventItemIds,
         });
-        const parts = [];
-        if (weedIds.length > 0) parts.push(`除草 ${weedIds.length} 块`);
-        if (insectIds.length > 0) parts.push(`除虫 ${insectIds.length} 块`);
-        if (socialEventItemIds.length > 0) parts.push(`清理社交道具 ${socialEventItemIds.length} 个`);
-        console.log(`[Action] 批量务农: ${parts.join('、') || `${farmIds.length} 块`}`);
         careOps += Math.max(1, weedIds.length + insectIds.length + socialEventItemIds.length);
       } catch {
         if (weedIds.length > 0) {
           await this.client.call(PLANT_SVC, 'WeedOut', { land_ids: weedIds, host_gid: hostGid });
-          console.log(`[Action] 批量除草 (${weedIds.length} 块)`);
           careOps += weedIds.length;
         }
         if (insectIds.length > 0) {
           await this.client.call(PLANT_SVC, 'Insecticide', { land_ids: insectIds, host_gid: hostGid });
-          console.log(`[Action] 批量除虫 (${insectIds.length} 块)`);
           careOps += insectIds.length;
         }
       }
@@ -782,7 +751,7 @@ export class FarmActions {
       land_id: landId,
       do_shared: false,
     });
-    console.log(`[Action] 自动解锁新土地 #${landId}`);
+    console.log('[农田] 已解锁新土地');
     return rep;
   }
 
@@ -790,7 +759,7 @@ export class FarmActions {
     const rep = await this.client.call(PLANT_SVC, 'UpgradeLand', {
       land_id: landId,
     });
-    console.log(`[Action] 自动升级土地 #${landId}`);
+    console.log('[农田] 已升级土地');
     return rep;
   }
 }

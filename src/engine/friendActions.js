@@ -209,11 +209,8 @@ export class FriendActions {
       totalSteal += res.stealCount;
     }
 
-    const parts = [];
-    if (totalHelp > 0) parts.push(`帮扶 ${totalHelp} 块地`);
-    if (totalSteal > 0) parts.push(`偷菜 ${totalSteal} 块地`);
-    if (parts.length > 0) {
-      this.log(`[好友农场] 巡查 ${visited} 位好友完成: ${parts.join('，')}`);
+    if (totalHelp > 0 || totalSteal > 0) {
+      this.log('[好友农场] 农场巡查完');
     }
     return { visited, totalHelp, totalSteal };
   }
@@ -310,7 +307,7 @@ export class FriendActions {
               : sum;
           }, 0);
           if (dogGiftCount > 0) {
-            this.log(`[好友农场] 帮扶触发护主犬「同气连枝」，获得礼包 x${dogGiftCount}`);
+            this.log('[好友农场] 帮扶触发护主犬「同气连枝」，获得礼包');
           }
           helpCount += farmIds.length;
         }
@@ -341,6 +338,6 @@ export class FriendActions {
     await this.guard.waitAction();
     await this.client.call(FRIEND_SVC, 'AcceptFriends', { friend_gids: gids });
     recordKnownFriendGids(gids, Number(this.client.gid || 0), this.log, '好友申请');
-    this.log(`[好友农场] 已自动同意 ${gids.length} 条好友申请`);
+    this.log('[好友农场] 已自动同意好友申请');
   }
 }

@@ -48,7 +48,9 @@ export const CONFIG = {
     ranchFeedOrganicStage: 'near_harvest',// 有机罐头喂养策略（对齐源站默认：'near_harvest'=成熟前10分钟冲刺, 'all'=全部, 'none'=不喂）
     autoRanchBreed: true,         // 牧场有空位时自动放养背包幼崽，不足时自动商店买幼崽补养
     autoRanchUpgrade: true,       // 牧场窝/棚/牧草机达到等级且牧场币(1007)足够时自动发起升级（绝不花点券/钻石）
-    autoRanchLab: true,           // 动物培育所：26级自动解锁 + 仅用免费松果和金券培育闪耀幼崽（绝不花点券）
+    autoRanchLab: true,           // 动物培育所：26级自动解锁 + 优先用免费松果培育，免费次数用完后允许用点券(1002)培育闪耀幼崽（绝不花钻石 1004）
+    autoRanchLabVoucher: true,    // 动物培育所允许使用点券(1002)进行培育（默认开启，遵循 ranchLabVoucherMinReserve 保底）
+    ranchLabVoucherMinReserve: 0, // 动物培育所点券保留底线（0=用完即停）
     autoRanchPineConeToVoucher: true, // 牧场集市自动用松果(1008)兑换牧场金券(1007)
     autoRanchSell: true,          // 自动出售牧场产物
     autoPetCare: true,            // 自动宠物看护（领同气连枝礼包 + 自动喂狗粮）

@@ -220,13 +220,13 @@ export class TravelActions {
     }
 
     const parts = [];
-    if (summary.initial) parts.push(`见面礼 ${summary.initial}`);
-    if (summary.letters) parts.push(`领信 ${summary.letters}`);
-    if (summary.settle) parts.push(`结算 ${summary.settle}`);
-    if (summary.pass) parts.push(`川蜀战令 ${summary.pass}`);
-    if (summary.cards) parts.push(`收赠卡 ${summary.cards}`);
-    if (summary.book) parts.push(`图鉴奖励 ${summary.book}`);
-    if (summary.bought) parts.push(`买食物 ${summary.bought}`);
+    if (summary.initial) parts.push('见面礼');
+    if (summary.letters) parts.push('领信');
+    if (summary.settle) parts.push('结算');
+    if (summary.pass) parts.push('川蜀战令');
+    if (summary.cards) parts.push('收赠卡');
+    if (summary.book) parts.push('图鉴奖励');
+    if (summary.bought) parts.push('买食物');
 
     if (parts.length > 0) {
       this.log(`[宠物旅行] 完成: ${parts.join('，')}`);
@@ -538,9 +538,9 @@ export class TravelActions {
               bagFreeMap.set(c.itemId, (bagFreeMap.get(c.itemId) || 0n) - c.count);
             }
           }
-          this.log(`[藏品] 已自动激活文创藏品 #${cand.id} (0→1星)`);
+          this.log('[藏品] 已自动激活文创藏品');
         } catch (e) {
-          this.log(`[藏品] 激活藏品 #${cand.id} 失败: ${e.message}`, 'WARN');
+          this.log(`[藏品] 激活藏品失败: ${e.message}`, 'WARN');
           break;
         }
       }
@@ -569,11 +569,7 @@ export class TravelActions {
             category: COLLECTION_CATEGORY,
           });
           summary.collectionScore++;
-          const scoresText = claimableMilestones.map((m) => num(m.score)).join('/');
-          const rewardCount = Array.isArray(rep?.total_rewards) ? rep.total_rewards.length : 0;
-          this.log(
-            `[藏品] 已领取藏品评分奖励（达标档位 ${scoresText} 分${rewardCount > 0 ? `，共 ${rewardCount} 项` : ''}）`
-          );
+          this.log('[藏品] 已领取藏品评分奖励');
         } catch (e) {
           this.log(`[藏品] 领取藏品评分奖励失败: ${e.message}`, 'WARN');
         }
@@ -785,7 +781,7 @@ export class TravelActions {
       await this.client.call(TRAVEL_SVC, 'PlaceItem', payload);
       summary.trip++;
       this.log(
-        `[宠物旅行] 已出发: ${chosenDog.name} 带「${food.name}」×${sendCount}${toy ? ` + 「${toy.name}」` : ''}`
+        `[宠物旅行] 已出发: ${chosenDog.name} 带「${food.name}」${toy ? ` + 「${toy.name}」` : ''}`
       );
     } catch (e) {
       if (/1049003/.test(e.message)) {
@@ -797,7 +793,7 @@ export class TravelActions {
             .call(TRAVEL_SVC, 'PlaceItem', payload)
             .then(() => {
               summary.trip++;
-              this.log(`[宠物旅行] 补领结算后已出发: ${chosenDog.name} 带「${food.name}」×${sendCount}`);
+              this.log(`[宠物旅行] 补领结算后已出发: ${chosenDog.name} 带「${food.name}」`);
             })
             .catch((e2) => {
               this.log(`[宠物旅行] 补领结算后出发仍失败: ${e2.message}`, 'WARN');

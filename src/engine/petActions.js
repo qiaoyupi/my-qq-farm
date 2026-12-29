@@ -39,7 +39,7 @@ export class PetActions {
         const claim = await this.client.call(DOG_SVC, 'ClaimSkillGifts', {});
         const claimed = Math.max(0, Number(claim?.claimed_count || claim?.item?.count || pendingCount));
         if (claimed > 0) {
-          this.log(`[宠物] 已领取同气连枝礼包 x${claimed}（${source}）`);
+          this.log(`[宠物] 已领取同气连枝礼包（${source}）`);
         }
         return claimed;
       } catch (e) {
@@ -124,7 +124,7 @@ export class PetActions {
               num: 1,
               price: Number(chosen.price),
             });
-            this.log(`[宠物] 已从宠物商店购买狗粮 #${chosen.item_id} (单价 ${chosen.price})`);
+            this.log('[宠物] 已从宠物商店购买狗粮');
             plan = await findBagFood();
           }
         } catch (e) {
@@ -140,7 +140,7 @@ export class PetActions {
         count: plan.count,
       });
       const newDays = Math.floor(Number(fed?.protect_time || protectSec) / DAY_SEC);
-      this.log(`[宠物] 已自动喂食狗粮 #${plan.id} x${plan.count}，看护剩余约 ${newDays} 天`);
+      this.log('[宠物] 已自动喂食狗粮');
     } catch (e) {
       this.log(`[宠物] 巡查异常: ${e.message}`, 'WARN');
     }

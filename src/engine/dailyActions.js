@@ -278,7 +278,7 @@ export class DailyActions {
     }
 
     if (soldCount > 0) {
-      this.log(`[仓库] 自动出售果实: ${soldNames.join('、')}`);
+      this.log('[仓库] 自动出售果实');
     }
     return soldCount;
   }
@@ -326,7 +326,7 @@ export class DailyActions {
     }
 
     if (opened > 0) {
-      this.log(`[仓库] 自动开启化肥礼包/道具 x${opened}`);
+      this.log('[仓库] 自动开启化肥礼包/道具');
     }
     return opened;
   }
@@ -357,7 +357,7 @@ export class DailyActions {
       }
     }
     if (opened > 0) {
-      this.log(`[仓库] 自动开启公益小红花结算礼包 x${opened}`);
+      this.log('[仓库] 自动开启公益小红花结算礼包');
     }
     return opened;
   }
@@ -388,7 +388,7 @@ export class DailyActions {
       }
     }
     if (opened > 0) {
-      this.log(`[仓库] 自动开启同气连枝礼包 x${opened}`);
+      this.log('[仓库] 自动开启同气连枝礼包');
     }
     return opened;
   }
@@ -423,7 +423,7 @@ export class DailyActions {
             do_shared: Number(t.share_multiple || 0) > 1,
           });
           claimed += 1;
-          this.log(`[任务] 已领取: ${t.desc || `任务#${id}`}`);
+          this.log('[任务] 已领取任务奖励');
         } catch {
           // 跳过失败项
         }
@@ -443,7 +443,7 @@ export class DailyActions {
           point_ids: pointIds,
         });
         claimed += pointIds.length;
-        this.log(`[任务] 已领取活跃度奖励 x${pointIds.length}`);
+        this.log('[任务] 已领取活跃度奖励');
       } catch {
         // 跳过
       }
@@ -460,7 +460,7 @@ export class DailyActions {
           const rep = await this.client.call(ILLUSTRATED_SVC, 'ClaimAllRewardsV2', { type });
           if (rep?.claimed_level_ids?.length > 0) {
             claimed += rep.claimed_level_ids.length;
-            this.log(`[图鉴] 已领取${type === 1 ? '普通' : '变异'}图鉴等级奖励 x${rep.claimed_level_ids.length}`);
+            this.log(`[图鉴] 已领取${type === 1 ? '普通' : '变异'}图鉴等级奖励`);
           }
         } catch {
           // 无可领图鉴奖励时静默
@@ -496,7 +496,7 @@ export class DailyActions {
         }
       } catch {}
     }
-    if (totalClaimed > 0) this.log(`[邮箱] 已一键领取 ${totalClaimed} 封奖励邮件`);
+    if (totalClaimed > 0) this.log('[邮箱] 已一键领取奖励邮件');
     return totalClaimed;
   }
 
@@ -528,7 +528,7 @@ export class DailyActions {
       } catch {}
     }
     this.markDoneToday('mall_free');
-    if (bought > 0) this.log(`[福利] 已领取商城免费礼包 x${bought}`);
+    if (bought > 0) this.log('[福利] 已领取商城免费礼包');
     return bought;
   }
 
@@ -591,9 +591,7 @@ export class DailyActions {
 
     const afterBought = Number(res?.purchase_limit?.bought_count || boughtCount + toBuy);
     const afterLimit = Number(res?.purchase_limit?.limit_count || limitMax);
-    this.log(
-      `[商城] 已用金豆豆(${toBuy * unitPrice})购买金豆豆藏品礼包 x${toBuy}（本周已购 ${afterBought}/${afterLimit}）`
-    );
+    this.log('[商城] 已用金豆豆购买金豆豆藏品礼包');
     return toBuy;
   }
 
@@ -626,7 +624,7 @@ export class DailyActions {
       }
     }
     if (opened > 0) {
-      this.log(`[仓库] 自动开启金豆豆藏品礼包 x${opened}`);
+      this.log('[仓库] 自动开启金豆豆藏品礼包');
     }
     return opened;
   }
@@ -750,7 +748,7 @@ export class DailyActions {
       try {
         await this.client.call(SOLAR_SVC, 'ClaimSolarSeason', { id });
         ops += 1;
-        this.log(`[节气日历] 已领取季度奖励 #${id}`);
+        this.log('[节气日历] 已领取季度奖励');
       } catch {}
     }
 
@@ -786,7 +784,7 @@ export class DailyActions {
     if (this.client.userInfo) {
       this.client.userInfo.gold = Math.max(0, gold - totalCost);
     }
-    this.log(`[神秘商人] 已用金币(${totalCost})购买物品#${npc.reward_item_id} x${rewardCount}`);
+    this.log('[神秘商人] 已用金币购买商品');
     return 1;
   }
 
@@ -823,9 +821,9 @@ export class DailyActions {
           this.client.userInfo.gold = gold;
         }
         bought += count;
-        this.log(`[稀有商店] 已用金币购买 ${getSeedName(Number(g.item_id))} x${count}`);
+        this.log(`[稀有商店] 已用金币购买${getSeedName(Number(g.item_id))}`);
       } catch (e) {
-        this.log(`[稀有商店] 购买跳过(物品#${g.item_id}): ${e.message}`, 'WARN');
+        this.log(`[稀有商店] 购买跳过: ${e.message}`, 'WARN');
       }
     }
 
