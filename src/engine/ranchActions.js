@@ -31,9 +31,10 @@ const DECOR_LIMIT = 3;
 const RANCH_MARKET_SHOP_ID = 7;
 const POOP_ITEM_ID = 7002; // 牧场粑粑（集市兑换有机化肥）
 const SHINE_GIFT_ITEM_ID = 300001; // 闪耀礼包
-const PINE_CONE_ITEM_ID = 1008; // 松果（优先动物培育所，余量可在集市兑牧场金券 1007，绝不直接卖出）
+const PINE_CONE_ITEM_ID = 1008; // 松果（优先动物培育所，余量在集市优先兑折扣有机化肥，再兑牧场金券 1007，绝不直接卖出）
 const RANCH_VOUCHER_ITEM_ID = 1007; // 牧场金券
 const POOP_EXCHANGE_REWARDS = [80012, 80011]; // 优先 4 小时有机化肥，其次 1 小时有机化肥
+const PINE_CONE_FERTILIZER_REWARDS = [80013, 80012, 80011]; // 8h > 4h > 1h 折扣有机化肥
 
 const NORMAL_CAN_SECS = new Map([
   [80021, 3600],
@@ -270,7 +271,7 @@ export class RanchActions {
   }
 
   async runRoutine(force = false, opts = {}) {
-    if (!this.isUnlocked() || !CONFIG.farm.autoRanch) return;
+    if (!this.isUnlocked()) return;
     const now = Date.now();
     const checkMs = Math.max(1, Number(CONFIG.farm.ranchCheckMinutes || 5)) * 60 * 1000;
     const resuming = this.yielded;
@@ -322,7 +323,7 @@ export class RanchActions {
   }
 
   async runFriendRanchRoutine(force = false, opts = {}) {
-    if (!this.isUnlocked() || !CONFIG.farm.stealFriendRanch) return false;
+    if (!this.isUnlocked()) return false;
     const now = Date.now();
     const checkMs = Math.max(1, Number(CONFIG.farm.ranchCheckMinutes || 5)) * 60 * 1000;
     if (!force && now - this.lastFriendRanchAt < checkMs) return false;
@@ -481,15 +482,13 @@ export class RanchActions {
 
     // 阶段 3：出售产物 + 建筑升级 + 动物培育所 + 集市粑粑换有机肥
     if (!this.completedPhases.has('sell_lab_market')) {
-      if (CONFIG.farm.autoRanchSell && activeBag) {
+      if (activeBag) {
         const sold = await this.sellRanchProducts(activeBag);
         if (sold > 0) {
           ops += sold;
           const freshBag = await fetchRanchBag();
           if (freshBag) activeBag = freshBag;
         }
-      }
-      if (CONFIG.farm.autoRanchUpgrade && activeBag) {
         const upgOps = await this.upgradeEligibleBuildings(facilities, activeBag);
         if (upgOps > 0) {
           ops += upgOps;
@@ -497,16 +496,12 @@ export class RanchActions {
           const freshBag = await fetchRanchBag();
           if (freshBag) activeBag = freshBag;
         }
-      }
-      if (CONFIG.farm.autoRanchLab && activeBag) {
         const labOps = await this.runAnimalLab(facilities, activeBag);
         if (labOps > 0) {
           ops += labOps;
           const freshBag = await fetchRanchBag();
           if (freshBag) activeBag = freshBag;
         }
-      }
-      if (activeBag) {
         ops += await this.exchangeInRanchMarket(activeBag);
       }
       this.completedPhases.add('sell_lab_market');
@@ -526,7 +521,7 @@ export class RanchActions {
         ops += await this.openShineGifts(activeBag);
       }
 
-      if (CONFIG.farm.autoRanchBreed && activeBag) {
+      if (activeBag) {
         const breedOps = await this.breedEmptyPens(facilities, activeBag);
         if (breedOps > 0) {
           ops += breedOps;
@@ -1195,7 +1190,7 @@ export class RanchActions {
     let poop = getBagItemCount(bag, POOP_ITEM_ID);
     let pineCones = getBagItemCount(bag, PINE_CONE_ITEM_ID);
     const wantPoop = poop >= 3;
-    const wantPineCone = Boolean(CONFIG.farm.autoRanchPineConeToVoucher) && pineCones >= 1;
+    const wantPineCone = pineCones >= 1;
     if (!wantPoop && !wantPineCone) return 0;
 
     let ops = 0;
@@ -1220,11 +1215,14 @@ export class RanchActions {
       const parsedGoods = (market.goods || []).map((card) => {
         const costItemId = Number(card.cost_item_id || 0);
         const rewardItemId = Number(card.item_id || 0);
+        const origPrice = Number(card.cost_count || 0);
+        const discPrice = Number(card.discount_price || 0);
         const inDiscount =
           Number(card.discount_start_time || 0) > 0 &&
           Number(card.discount_start_time) <= nowSec &&
           nowSec < Number(card.discount_end_time || 0);
-        const unitPrice = Number(inDiscount ? card.discount_price : card.cost_count) || 0;
+        const isDiscounted = inDiscount && discPrice > 0 && origPrice > 0 && discPrice < origPrice;
+        const unitPrice = (isDiscounted ? discPrice : origPrice) || 0;
         const limit = Number(card.limit_count || 0);
         const used = Number(card.limit_used || 0);
         const remaining = limit > 0 ? Math.max(0, limit - used) : Infinity;
@@ -1237,6 +1235,7 @@ export class RanchActions {
           rewardItemId,
           rewardCount: Number(card.item_count || 1),
           unitPrice,
+          isDiscounted,
           remaining,
           condsOk,
         };
@@ -1289,8 +1288,57 @@ export class RanchActions {
         }
       }
 
-      // 2) 松果兑换牧场金券 (1008 -> 1007)
+      // 2) 松果优先兑换折扣有机化肥 (1008 -> 80013/80012/80011，严格仅限折扣价)
       if (wantPineCone) {
+        const pineFertCandidates = parsedGoods
+          .filter(
+            (g) =>
+              g.goodsId > 0 &&
+              g.costItemId === PINE_CONE_ITEM_ID &&
+              g.isDiscounted &&
+              g.unitPrice > 0 &&
+              g.remaining > 0 &&
+              g.condsOk &&
+              PINE_CONE_FERTILIZER_REWARDS.includes(g.rewardItemId)
+          )
+          .sort(
+            (a, b) =>
+              PINE_CONE_FERTILIZER_REWARDS.indexOf(a.rewardItemId) -
+              PINE_CONE_FERTILIZER_REWARDS.indexOf(b.rewardItemId)
+          );
+
+        for (const good of pineFertCandidates) {
+          if (pineCones < good.unitPrice) continue;
+          const count = Math.min(Math.floor(pineCones / good.unitPrice), good.remaining);
+          if (count < 1) continue;
+          await this.guard.waitAction();
+          try {
+            await this.client.call(
+              SHOP_SVC,
+              'RotationBuyGoods',
+              {
+                goods_id: good.goodsId,
+                count,
+                period_day: periodDay,
+                round_index: roundIndex,
+              },
+              10000,
+              {
+                reqType: 'gamepb.ranchpb.RotationBuyGoodsRequest',
+                respType: 'gamepb.ranchpb.RotationBuyGoodsReply',
+              }
+            );
+            pineCones = Math.max(0, pineCones - good.unitPrice * count);
+            ops += 1;
+          } catch (e) {
+            this.log(`[牧场] 集市松果兑折扣有机化肥跳过: ${e.message}`, 'WARN');
+            break;
+          }
+        }
+      }
+
+      // 3) 剩余松果兑换牧场金券 (1008 -> 1007)
+      if (wantPineCone && pineCones >= 1) {
         const pineCandidates = parsedGoods
           .filter(
             (g) =>
@@ -1441,8 +1489,8 @@ export class RanchActions {
       }
     }
 
-    // 阶段 2：免费次数用完后，如开启 autoRanchLabVoucher 则允许使用点券(1002)培育（绝不花钻石 1004）
-    if (freeRemaining <= 0 && CONFIG.farm.autoRanchLabVoucher && paidRemaining > 0 && paidPrice > 0) {
+    // 阶段 2：免费次数用完后，允许使用点券(1002)培育（遵守保底，绝不花钻石 1004）
+    if (freeRemaining <= 0 && paidRemaining > 0 && paidPrice > 0) {
       const reserve = Math.max(0, Number(CONFIG.farm.ranchLabVoucherMinReserve || 0));
       let voucherBalance = getBagItemCount(bag, 1002);
       if (voucherBalance <= 0) {

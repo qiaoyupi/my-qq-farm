@@ -47,7 +47,14 @@ message UseReply {
     UseLandReward land_reward = 5;
     UseSocialReward social_reward = 6;
     RandomPackUseRsp random_pack = 100;
-    gamepb.restaurantpb.RestaurantItemUseResult restaurant = 810;
+    gamepb.restaurantpb.RestaurantItemUseResult restaurant = 101;
+    UseTakeoutReply takeout = 102;
+}
+
+message UseTakeoutReply {
+    repeated corepb.Item used_items = 1;
+    repeated corepb.Item items = 2;
+    int64 completed = 3;
 }
 
 message RandomPackUseRsp {

@@ -15,12 +15,16 @@ const SOLAR_SVC = 'gamepb.solartermspb.SolarTermsV2Service';
 const MYSTERY_SVC = 'gamepb.mysteryshoppb.MysteryShopService';
 const SHOP_SVC = 'gamepb.shoppb.ShopService';
 const ACTIVITY_SVC = 'gamepb.activitypb.ActivityService';
+const IAA_SVC = 'gamepb.iaapb.IaaService';
 const GOLD_ITEM_ID = 1001;
 const GOLD_BEAN_ITEM_ID = 1005;
 const LIMITED_MALL_SLOT_TYPE = 5;
 const GOLD_BEAN_COLLECTION_GOODS_ID = 1047;
 const GOLD_BEAN_COLLECTION_GIFT_ITEM_ID = 101619;
 const RARE_SHOP_ID = 8;
+const RARE_SHOP_AD_UNIT_ID = 10002;
+const RARE_SHOP_AD_BACKOFF_MS = [60 * 60 * 1000, 4 * 60 * 60 * 1000];
+const CLIENT_REPORT_COND_TYPES = new Set([15, 25]);
 const PERIODIC_CHECK_MS = 30 * 60 * 1000;
 const ILLUSTRATED_CHECK_MS = 5 * 60 * 1000;
 const ACTIVITY_WINDOWS_TTL_MS = 5 * 60 * 1000;
@@ -102,9 +106,45 @@ export class DailyActions {
     this.lastMysteryCheckAt = 0;
     this.lastRareShopCheckAt = 0;
     this.lastMysteryBoughtKey = '';
+    this.rareShopStatePath = path.resolve(process.cwd(), 'data', '.rare-shop-state.json');
+    this.rareShopState = this.loadRareShopState();
     this.activityWindows = new Map();
     this.activityWindowsLoadedAt = 0;
     this.activityWindowsLoaded = false;
+  }
+
+  loadRareShopState() {
+    const empty = { cycleKey: '', refreshed: false, failCount: 0, nextRetryAt: 0 };
+    if (process.env.DISABLE_FILE_LOG === '1') return empty;
+    try {
+      if (fs.existsSync(this.rareShopStatePath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.rareShopStatePath, 'utf-8'));
+        if (parsed && typeof parsed === 'object') {
+          return {
+            cycleKey: String(parsed.cycleKey || ''),
+            refreshed: Boolean(parsed.refreshed),
+            failCount: Math.max(0, Number(parsed.failCount || 0)),
+            nextRetryAt: Math.max(0, Number(parsed.nextRetryAt || 0)),
+          };
+        }
+      }
+    } catch {
+      // 忽略损坏的状态缓存
+    }
+    return empty;
+  }
+
+  saveRareShopState() {
+    if (process.env.DISABLE_FILE_LOG === '1') return;
+    try {
+      const dir = path.dirname(this.rareShopStatePath);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${this.rareShopStatePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.rareShopState, null, 2), 'utf-8');
+      fs.renameSync(tmp, this.rareShopStatePath);
+    } catch {
+      // 持久化失败不影响主流程
+    }
   }
 
   isDoneToday(key) {
@@ -120,51 +160,36 @@ export class DailyActions {
   }
 
   async runRoutine() {
-    if (CONFIG.farm.autoSell) {
-      await this.sellAllFruits().catch((e) => this.log(`仓库出售失败: ${e.message}`, 'WARN'));
-    }
-    if (CONFIG.farm.autoOpenFertilizerPacks) {
-      await this.openFertilizerPacks().catch((e) => this.log(`开启化肥礼包失败: ${e.message}`, 'WARN'));
-    }
+    await this.sellAllFruits().catch((e) => this.log(`仓库出售失败: ${e.message}`, 'WARN'));
+    await this.openFertilizerPacks().catch((e) => this.log(`开启化肥礼包失败: ${e.message}`, 'WARN'));
     await this.openCharitySettlementGifts().catch((e) => this.log(`开启公益结算礼包失败: ${e.message}`, 'WARN'));
     await this.openCompanionGifts().catch((e) => this.log(`开启同气连枝礼包失败: ${e.message}`, 'WARN'));
-    if (CONFIG.farm.autoTask) {
-      await this.claimTasks().catch((e) => this.log(`领取任务失败: ${e.message}`, 'WARN'));
-    }
-    if (CONFIG.farm.autoEmail && Date.now() - this.lastEmailCheckAt >= PERIODIC_CHECK_MS) {
+    await this.claimTasks().catch((e) => this.log(`领取任务失败: ${e.message}`, 'WARN'));
+    if (Date.now() - this.lastEmailCheckAt >= PERIODIC_CHECK_MS) {
       await this.claimEmails().catch((e) => this.log(`领取邮箱失败: ${e.message}`, 'WARN'));
     }
-    if (CONFIG.farm.autoFreeGifts) {
-      if (!this.isDoneToday('mall_free')) {
-        await this.claimMallFreeGifts().catch((e) => this.log(`商城免费礼包失败: ${e.message}`, 'WARN'));
-      }
-      if (!this.isDoneToday('qqvip')) {
-        await this.claimQQVipGift().catch((e) => this.log(`QQ会员礼包失败: ${e.message}`, 'WARN'));
-      }
-      if (!this.isDoneToday('monthcard')) {
-        await this.claimMonthCard().catch((e) => this.log(`月卡礼包失败: ${e.message}`, 'WARN'));
-      }
-      if (!this.isDoneToday('share')) {
-        await this.claimDailyShare().catch((e) => this.log(`每日分享礼包失败: ${e.message}`, 'WARN'));
-      }
-      await this.runSolarCalendar().catch((e) => this.log(`节气日历检查失败: ${e.message}`, 'WARN'));
+    if (!this.isDoneToday('mall_free')) {
+      await this.claimMallFreeGifts().catch((e) => this.log(`商城免费礼包失败: ${e.message}`, 'WARN'));
     }
-    let boughtCollectionGifts = 0;
-    if (CONFIG.farm.autoBuyGoldBeanCollectionGift) {
-      boughtCollectionGifts = await this.buyGoldBeanCollectionGifts().catch((e) => {
-        this.log(`购买金豆豆藏品礼包失败: ${e.message}`, 'WARN');
-        return 0;
-      });
+    if (!this.isDoneToday('qqvip')) {
+      await this.claimQQVipGift().catch((e) => this.log(`QQ会员礼包失败: ${e.message}`, 'WARN'));
     }
-    if (CONFIG.farm.autoOpenGoldBeanCollectionGift) {
-      await this.openGoldBeanCollectionGifts(boughtCollectionGifts > 0).catch((e) =>
-        this.log(`开启金豆豆藏品礼包失败: ${e.message}`, 'WARN')
-      );
+    if (!this.isDoneToday('monthcard')) {
+      await this.claimMonthCard().catch((e) => this.log(`月卡礼包失败: ${e.message}`, 'WARN'));
     }
-    if (CONFIG.farm.autoBuySeed) {
-      await this.runMysteryShop().catch((e) => this.log(`神秘商人检查失败: ${e.message}`, 'WARN'));
-      await this.runRareShop().catch((e) => this.log(`稀有商店检查失败: ${e.message}`, 'WARN'));
+    if (!this.isDoneToday('share')) {
+      await this.claimDailyShare().catch((e) => this.log(`每日分享礼包失败: ${e.message}`, 'WARN'));
     }
+    await this.runSolarCalendar().catch((e) => this.log(`节气日历检查失败: ${e.message}`, 'WARN'));
+    const boughtCollectionGifts = await this.buyGoldBeanCollectionGifts().catch((e) => {
+      this.log(`购买金豆豆藏品礼包失败: ${e.message}`, 'WARN');
+      return 0;
+    });
+    await this.openGoldBeanCollectionGifts(boughtCollectionGifts > 0).catch((e) =>
+      this.log(`开启金豆豆藏品礼包失败: ${e.message}`, 'WARN')
+    );
+    await this.runMysteryShop().catch((e) => this.log(`神秘商人检查失败: ${e.message}`, 'WARN'));
+    await this.runRareShop().catch((e) => this.log(`稀有商店检查失败: ${e.message}`, 'WARN'));
   }
 
   async getSellConditionContext() {
@@ -394,43 +419,95 @@ export class DailyActions {
   }
 
   async claimTasks() {
-    const reply = await this.client.call(TASK_SVC, 'TaskInfo', {});
-    const ti = reply?.task_info;
-    if (!ti) return 0;
-
-    const allTasks = [
-      ...(ti.tasks || []),
-      ...(ti.growth_tasks || []),
-      ...(ti.daily_tasks || []),
-    ];
     // 跳过牧场(4~6)与餐厅(7~9)跨空间任务，交由各自场景模块独立领取
     const CROSS_SCENE_TASK_TYPES = new Set([4, 5, 6, 7, 8, 9]);
-    const seen = new Set();
+    const attemptedClaim = new Set();
+    const attemptedReport = new Set();
     let claimed = 0;
+    let lastTi = null;
+    let claimedAnyTask = false;
 
-    for (const t of allTasks) {
-      const id = Number(t?.id || 0);
-      const taskType = Number(t?.task_type || 0);
-      const total = Number(t?.total_progress || 0);
-      const prog = Number(t?.progress || 0);
-      if (id <= 0 || seen.has(id) || CROSS_SCENE_TASK_TYPES.has(taskType)) continue;
-      seen.add(id);
-      if (t.is_unlocked && !t.is_claimed && total > 0 && prog >= total) {
+    for (let pass = 0; pass < 5; pass++) {
+      let reply = await this.client.call(TASK_SVC, 'TaskInfo', {});
+      let ti = reply?.task_info;
+      if (!ti) break;
+      lastTi = ti;
+
+      // 成长任务客户端上报进度（cond_type=15/25）
+      const growthCandidates = [
+        ...(ti.growth_tasks || []),
+        ...(ti.tasks || []).filter((t) => Number(t?.task_type || 0) === 1),
+      ];
+      let reportedAny = false;
+      for (const t of growthCandidates) {
+        const id = Number(t?.id || 0);
+        const total = Number(t?.total_progress || 0);
+        const prog = Number(t?.progress || 0);
+        const condType = Number(t?.cond_type || 0);
+        if (id <= 0 || attemptedReport.has(id)) continue;
+        if (!t?.is_unlocked || t?.is_claimed) continue;
+        if (!CLIENT_REPORT_COND_TYPES.has(condType) || total <= 0 || prog >= total) continue;
+        attemptedReport.add(id);
         await this.guard.waitAction();
         try {
-          await this.client.call(TASK_SVC, 'ClaimTaskReward', {
-            id,
-            do_shared: Number(t.share_multiple || 0) > 1,
-          });
-          claimed += 1;
-          this.log('[任务] 已领取任务奖励');
+          await this.client.call(TASK_SVC, 'ClientReportProgress', { task_id: id, progress: total });
+          reportedAny = true;
         } catch {
-          // 跳过失败项
+          // 上报失败不阻断后续任务领取
         }
       }
+
+      if (reportedAny) {
+        reply = await this.client.call(TASK_SVC, 'TaskInfo', {});
+        if (reply?.task_info) {
+          ti = reply.task_info;
+          lastTi = ti;
+        }
+      }
+
+      const growthIds = new Set((ti.growth_tasks || []).map((t) => Number(t?.id || 0)).filter((id) => id > 0));
+      const allTasks = [
+        ...(ti.tasks || []),
+        ...(ti.growth_tasks || []),
+        ...(ti.daily_tasks || []),
+      ];
+      const seen = new Set();
+      let claimedGrowthThisPass = false;
+
+      for (const t of allTasks) {
+        const id = Number(t?.id || 0);
+        const taskType = Number(t?.task_type || 0);
+        const total = Number(t?.total_progress || 0);
+        const prog = Number(t?.progress || 0);
+        if (id <= 0 || seen.has(id) || attemptedClaim.has(id) || CROSS_SCENE_TASK_TYPES.has(taskType)) continue;
+        seen.add(id);
+        if (t.is_unlocked && !t.is_claimed && total > 0 && prog >= total) {
+          attemptedClaim.add(id);
+          await this.guard.waitAction();
+          try {
+            await this.client.call(TASK_SVC, 'ClaimTaskReward', {
+              id,
+              do_shared: Number(t.share_multiple || 0) > 1,
+            });
+            claimed += 1;
+            claimedAnyTask = true;
+            if (taskType === 1 || growthIds.has(id)) claimedGrowthThisPass = true;
+            this.log('[任务] 已领取任务奖励');
+          } catch {
+            // 跳过失败项
+          }
+        }
+      }
+
+      if (!claimedGrowthThisPass) break;
     }
 
-    for (const active of ti.actives || []) {
+    if (claimedAnyTask) {
+      const refreshed = await this.client.call(TASK_SVC, 'TaskInfo', {}).catch(() => null);
+      if (refreshed?.task_info) lastTi = refreshed.task_info;
+    }
+
+    for (const active of lastTi?.actives || []) {
       const pointIds = (active.rewards || [])
         .filter((r) => Number(r.status) === 2)
         .map((r) => Number(r.point_id))
@@ -788,12 +865,7 @@ export class DailyActions {
     return 1;
   }
 
-  async runRareShop() {
-    const now = Date.now();
-    if (now - this.lastRareShopCheckAt < PERIODIC_CHECK_MS) return 0;
-    this.lastRareShopCheckAt = now;
-
-    const reply = await this.client.call(SHOP_SVC, 'RefreshShopInfo', { shop_id: RARE_SHOP_ID });
+  async buyRareShopGoldGoods(reply) {
     const source = Number(reply?.status || 0) || 1;
     let gold = Number(this.client.userInfo?.gold || 0);
     let bought = 0;
@@ -824,6 +896,77 @@ export class DailyActions {
         this.log(`[稀有商店] 已用金币购买${getSeedName(Number(g.item_id))}`);
       } catch (e) {
         this.log(`[稀有商店] 购买跳过: ${e.message}`, 'WARN');
+      }
+    }
+    return bought;
+  }
+
+  async runRareShop() {
+    const now = Date.now();
+    if (now - this.lastRareShopCheckAt < PERIODIC_CHECK_MS) return 0;
+    this.lastRareShopCheckAt = now;
+
+    let reply = await this.client.call(SHOP_SVC, 'RefreshShopInfo', { shop_id: RARE_SHOP_ID });
+    let bought = await this.buyRareShopGoldGoods(reply);
+
+    const nextRefresh = Number(reply?.next_refresh_time || 0);
+    const cycleKey = nextRefresh > 0 ? `next:${nextRefresh}` : `day:${todayKey()}`;
+    if (!this.rareShopState || this.rareShopState.cycleKey !== cycleKey) {
+      this.rareShopState = { cycleKey, refreshed: false, failCount: 0, nextRetryAt: 0 };
+      this.saveRareShopState();
+    }
+
+    if (
+      !this.rareShopState.refreshed &&
+      this.rareShopState.failCount < 3 &&
+      Date.now() >= this.rareShopState.nextRetryAt
+    ) {
+      const shelfSig = (rep) =>
+        `${Number(rep?.status || 0)}|${(rep?.goods_list || [])
+          .map((g) => `${Number(g?.index || 0)}:${Number(g?.item_id || 0)}:${Number(g?.item_count || 0)}:${Number(g?.price || 0)}`)
+          .join(',')}`;
+      const beforeSig = shelfSig(reply);
+
+      try {
+        await this.guard.waitAction();
+        const adReply = await this.client.call(IAA_SVC, 'RequestAd', {
+          ad_unit_id: RARE_SHOP_AD_UNIT_ID,
+          scene: 1,
+        });
+        const token = String(adReply?.token || '').trim();
+        if (!token) throw new Error('广告返回空 token');
+        await this.guard.waitAction();
+        await this.client.call(IAA_SVC, 'ReportAd', { token, result: 0 });
+
+        let refreshedReply = reply;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const polled = await this.client.call(SHOP_SVC, 'RefreshShopInfo', { shop_id: RARE_SHOP_ID });
+          refreshedReply = polled;
+          if (shelfSig(polled) !== beforeSig) break;
+          if (attempt < 3) await new Promise((r) => setTimeout(r, 1000));
+        }
+
+        this.rareShopState.refreshed = true;
+        this.rareShopState.failCount = 0;
+        this.rareShopState.nextRetryAt = 0;
+        this.saveRareShopState();
+        this.log('[稀有商店] 已完成看广告刷新货架');
+        bought += await this.buyRareShopGoldGoods(refreshedReply);
+      } catch (e) {
+        const msg = String(e?.message || e || '');
+        if (msg.includes('1004019') || msg.includes('1044006')) {
+          this.rareShopState.refreshed = true;
+          this.saveRareShopState();
+        } else {
+          this.rareShopState.failCount += 1;
+          const backoff =
+            RARE_SHOP_AD_BACKOFF_MS[
+              Math.min(this.rareShopState.failCount - 1, RARE_SHOP_AD_BACKOFF_MS.length - 1)
+            ];
+          this.rareShopState.nextRetryAt = Date.now() + backoff;
+          this.saveRareShopState();
+          this.log(`[稀有商店] 广告刷新跳过: ${msg}`, 'WARN');
+        }
       }
     }
 

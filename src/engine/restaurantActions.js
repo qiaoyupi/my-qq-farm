@@ -17,6 +17,12 @@ const RESTAURANT_SHARE_DOC_ID = 3001;
 const VOUCHER_ID = 1002; // 点券（允许餐厅升级/扩建/装扮/换肤/购买家具，遵守保底）
 const DIAMOND_ID = 1004; // 钻石（全局绝对禁止自动消耗）
 const FOOD_COIN_ID = 1034; // 美食金币
+const CHEF_VOUCHER_ID = 1036; // 厨神券（允许买礼包商店小份外卖 80041 与限时商店大麦 6021）
+const BARLEY_ITEM_ID = 6021; // 大麦
+const SMALL_TAKEOUT_ITEM_ID = 80041; // 小份外卖
+const RESTAURANT_TAKEOUT_USE_CONFIG = { 80041: 27, 80042: 28, 80043: 29 };
+const RESTAURANT_DECOR_USE_CONFIG = { 6021: 602106, 6022: 602206, 6023: 602306 };
+const RESTAURANT_DECOR_NAMES = { 6021: '大麦', 6022: '满堂红', 6023: '彩蝶迎宾' };
 const FORBIDDEN_CURRENCY_IDS = new Set([VOUCHER_ID, DIAMOND_ID]); // 常规操作绝不自动消耗点券/钻石（钻石 1004 全局绝对禁止）
 const BUSY_PAUSE_MS = 30_000;
 const BUSY_LOG_GAP_MS = 60_000;
@@ -296,6 +302,56 @@ export class RestaurantActions {
     this.shareGiftDoneDate = '';
     this.shareGiftLastTryAt = 0;
     this.nextFriendIndex = 0;
+    this.dailyQuotaPath = path.resolve(process.cwd(), 'data', '.restaurant-daily-quota.json');
+    this.dailyQuota = this.loadDailyQuota();
+  }
+
+  loadDailyQuota() {
+    const today = todayKey();
+    if (process.env.DISABLE_FILE_LOG === '1') return { day: today, counts: {} };
+    try {
+      if (fs.existsSync(this.dailyQuotaPath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.dailyQuotaPath, 'utf-8'));
+        if (parsed && parsed.day === today && parsed.counts && typeof parsed.counts === 'object') {
+          const counts = {};
+          for (const [k, v] of Object.entries(parsed.counts)) {
+            const n = Math.floor(Number(v));
+            if (Number.isSafeInteger(n) && n >= 0) counts[k] = n;
+          }
+          return { day: today, counts };
+        }
+      }
+    } catch {
+      // 忽略损坏的配额缓存文件
+    }
+    return { day: today, counts: {} };
+  }
+
+  ensureDailyQuotaToday() {
+    const today = todayKey();
+    if (!this.dailyQuota || this.dailyQuota.day !== today) {
+      this.dailyQuota = { day: today, counts: {} };
+    }
+  }
+
+  getDailyQuotaCount(key) {
+    this.ensureDailyQuotaToday();
+    return Math.max(0, Number(this.dailyQuota.counts[key] || 0));
+  }
+
+  incDailyQuotaCount(key, delta = 1) {
+    this.ensureDailyQuotaToday();
+    this.dailyQuota.counts[key] = this.getDailyQuotaCount(key) + Math.max(0, Number(delta || 0));
+    if (process.env.DISABLE_FILE_LOG === '1') return;
+    try {
+      const dir = path.dirname(this.dailyQuotaPath);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${this.dailyQuotaPath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.dailyQuota, null, 2), 'utf-8');
+      fs.renameSync(tmp, this.dailyQuotaPath);
+    } catch {
+      // 持久化失败不影响主流程
+    }
   }
 
   isUnlocked() {
@@ -349,6 +405,27 @@ export class RestaurantActions {
 
   async getBag() {
     return this.client.call(ITEM_SVC, 'Bag', {});
+  }
+
+  async getRestaurantBag() {
+    try {
+      const rep = await this.client.call(
+        ITEM_SVC,
+        'GetBag',
+        { global_scene_id: 3 },
+        10000,
+        {
+          reqType: 'gamepb.ranchpb.GetBagRequest',
+          respType: 'gamepb.ranchpb.GetBagReply',
+        }
+      );
+      const items = [...(rep?.physical_items || []), ...(rep?.virtual_items || [])];
+      if (items.length > 0) return items;
+    } catch {
+      // 场景 3 背包失败时回退通用背包
+    }
+    const bag = await this.getBag();
+    return getBagItems(bag);
   }
 
   async getItemBalance(itemId) {
@@ -885,9 +962,8 @@ export class RestaurantActions {
     return recalledCount > 0 ? '完成偷师' : '';
   }
 
-  // 5. 自动领取兼职工资 + 雇佣记录奖励（使用 64 位整数字符串防精度丢失）
+  // 5. 自动领取兼职工资 + 雇佣记录工资（统一合并调用 ClaimWage，使用 64 位整数字符串防精度丢失）
   async autoStaffClaim() {
-    let claimed = 0;
     const reply = await this.rpc(
       'RestaurantStaffService',
       'GetEmployOverview',
@@ -896,21 +972,12 @@ export class RestaurantActions {
       'GetEmployOverviewResponse'
     );
     const active = reply?.employee_state?.active || [];
-    const wageIds = active
-      .filter((r) => num(r.status) === 2)
-      .map((r) => validInt64Id(r.employment_id))
-      .filter(Boolean);
-    if (wageIds.length > 0) {
-      await this.guard.waitAction();
-      await this.rpc(
-        'RestaurantStaffService',
-        'ClaimWage',
-        { employment_ids: wageIds },
-        'ClaimWageRequest',
-        'ClaimWageResponse'
-      );
-      claimed += wageIds.length;
-    }
+    const idSet = new Set(
+      active
+        .filter((r) => num(r.status) === 2)
+        .map((r) => validInt64Id(r.employment_id))
+        .filter(Boolean)
+    );
 
     try {
       const recReply = await this.rpc(
@@ -920,25 +987,31 @@ export class RestaurantActions {
         'GetEmploymentRecordsRequest',
         'GetEmploymentRecordsResponse'
       );
-      const rewardIds = (recReply?.records || [])
-        .filter((r) => num(r.claimed_at) === 0 && (r.claimable_rewards || []).length > 0)
-        .map((r) => validInt64Id(r.employment_id))
-        .filter(Boolean);
-      if (rewardIds.length > 0) {
-        await this.guard.waitAction();
-        await this.rpc(
-          'RestaurantStaffService',
-          'ClaimEmploymentReward',
-          { employment_ids: rewardIds },
-          'ClaimEmploymentRewardRequest',
-          'ClaimEmploymentRewardResponse'
-        );
-        claimed += rewardIds.length;
+      const nowMs = this.client.getServerTimeMs ? this.client.getServerTimeMs() : Date.now();
+      for (const r of recReply?.records || []) {
+        if (num(r?.claimed_at) !== 0 || (r?.claimable_rewards || []).length === 0) continue;
+        const rawEnd = num(r?.end_at ?? r?.end_time ?? 0);
+        const endMs = rawEnd > 0 ? (rawEnd < 100_000_000_000 ? rawEnd * 1000 : rawEnd) : 0;
+        if (endMs > 0 && endMs > nowMs) continue;
+        const id = validInt64Id(r?.employment_id);
+        if (id) idSet.add(id);
       }
     } catch (e) {
-      this.noteError('领雇佣记录奖励', e);
+      this.noteError('读取雇佣记录', e);
     }
-    return claimed;
+
+    const wageIds = [...idSet];
+    if (wageIds.length === 0) return 0;
+
+    await this.guard.waitAction();
+    await this.rpc(
+      'RestaurantStaffService',
+      'ClaimWage',
+      { employment_ids: wageIds },
+      'ClaimWageRequest',
+      'ClaimWageResponse'
+    );
+    return wageIds.length;
   }
 
   // 5.5 清理自家餐厅垃圾与社交道具
@@ -1125,30 +1198,212 @@ export class RestaurantActions {
     return 1;
   }
 
-  // 7. 自动使用背包中的餐厅外卖道具
+  // 6.5 自动用厨神券(1036)购买礼包商店小份外卖(80041)与限时商店大麦(6021)（对齐 qq-farm-bot-li PR#69：外卖按每日配额控量、大麦按限购买满，绝不花钻石 1004）
+  async autoBuyChefVoucherGoods() {
+    if (this.isBusyPaused()) return 0;
+    let chefVoucherBalance = await this.getItemBalance(CHEF_VOUCHER_ID);
+    if (chefVoucherBalance <= 0) return 0;
+
+    const rawDailyLimit = CONFIG.farm.restaurantChefVoucherTakeoutDailyLimit;
+    const takeoutDailyLimit = Number.isFinite(Number(rawDailyLimit))
+      ? Math.max(0, Math.min(20, Math.floor(Number(rawDailyLimit))))
+      : 1;
+
+    const now = Date.now();
+    const nowSec = Math.floor(now / 1000);
+    const targets = [
+      { quota: 'voucher', slotType: 8, itemId: SMALL_TAKEOUT_ITEM_ID, buyToLimit: false, dailyCap: takeoutDailyLimit },
+      { quota: 'limited_voucher', slotType: 9, itemId: BARLEY_ITEM_ID, buyToLimit: true, dailyCap: 2 },
+    ];
+    let bought = 0;
+
+    for (const target of targets) {
+      if (this.isBusyPaused() || chefVoucherBalance <= 0) break;
+      if (!target.buyToLimit && this.getDailyQuotaCount(target.quota) >= target.dailyCap) continue;
+
+      let reply;
+      try {
+        reply = await this.client.call(MALL_SVC, 'GetMallListBySlotType', {
+          slot_type: target.slotType,
+          is_manual_open: false,
+          global_scene_id: 3,
+        });
+      } catch {
+        continue;
+      }
+      const goodsList = Array.isArray(reply?.goods_list) ? reply.goods_list : [];
+      for (const g of goodsList) {
+        if (this.isBusyPaused() || chefVoucherBalance <= 0) break;
+        const gid = num(g?.goods_id);
+        if (!g || !gid || (this.blockedMallGoods.get(gid) || 0) > now) continue;
+        if (g.is_free === true || g.is_owned === true) continue;
+        if (g.ad_only || g.share?.share_only || /分享/.test(String(g.name || ''))) continue;
+        if (!isMallGoodsAvailable(g)) continue;
+        // 严格仅允许厨神券(1036)，绝不花钻石(1004)或其他货币
+        if (num(g.price?.id) !== CHEF_VOUCHER_ID) continue;
+        const rewards = Array.isArray(g.reward_items) ? g.reward_items : [];
+        if (!rewards.some((r) => num(r?.id) === target.itemId)) continue;
+
+        const basePrice = num(g.price?.count);
+        const discPrice = num(g.discount_price);
+        const promoStart = num(g.promotion_start_time);
+        const promoEnd = num(g.promotion_end_time) || num(g.discount_end_time);
+        const inPromo = discPrice > 0 && (g.is_discounted || promoEnd > 0) && (!promoStart || promoStart <= nowSec) && (!promoEnd || promoEnd > nowSec);
+        const unitPrice = inPromo ? discPrice : basePrice;
+        if (unitPrice <= 0 || unitPrice > chefVoucherBalance) continue;
+
+        const limitCount = num(g.purchase_limit?.limit_count);
+        const boughtCount = num(g.purchase_limit?.bought_count);
+        const serverRemaining = limitCount > 0 ? Math.max(0, limitCount - boughtCount) : null;
+        const cap = target.buyToLimit
+          ? (limitCount > 0 ? Math.min(limitCount, 99) : target.dailyCap)
+          : target.dailyCap;
+        const quotaLeft = Math.max(0, cap - this.getDailyQuotaCount(target.quota));
+        if (quotaLeft <= 0) break;
+
+        const times = Math.min(
+          quotaLeft,
+          serverRemaining !== null ? serverRemaining : quotaLeft,
+          Math.floor(chefVoucherBalance / unitPrice)
+        );
+        for (let i = 0; i < times; i++) {
+          if (this.isBusyPaused() || chefVoucherBalance < unitPrice) break;
+          await this.guard.waitAction();
+          try {
+            const res = await this.client.call(MALL_SVC, 'Purchase', { goods_id: gid, count: 1 });
+            if (res?.success === true) {
+              chefVoucherBalance -= unitPrice;
+              this.incDailyQuotaCount(target.quota, 1);
+              bought += 1;
+              this.log(`[餐厅] 厨神券购买：${g.name || `商品#${gid}`}`);
+            } else {
+              this.blockedMallGoods.set(gid, now + 30 * 60_000);
+              break;
+            }
+          } catch (e) {
+            if (!isBusyError(e)) this.blockedMallGoods.set(gid, now + 30 * 60_000);
+            this.noteError(`厨神券购买(${g.name || gid})`, e);
+            break;
+          }
+        }
+      }
+    }
+    return bought;
+  }
+
+  // 7. 自动使用餐厅背包中的外卖道具（读场景 3 背包 + 传 use_config_id 与 uid 候选用例）
   async autoUseTakeout() {
-    if (TABLES.takeoutItemIds.size === 0) return 0;
-    const bag = await this.getBag();
-    const items = getBagItems(bag).filter(
-      (it) => TABLES.takeoutItemIds.has(num(it?.id)) && num(it?.count) > 0 && !it?.locked
+    if (TABLES.takeoutItemIds.size === 0 && Object.keys(RESTAURANT_TAKEOUT_USE_CONFIG).length === 0) return 0;
+    const bagItems = await this.getRestaurantBag();
+    const items = bagItems.filter(
+      (it) =>
+        (TABLES.takeoutItemIds.has(num(it?.id)) || Boolean(RESTAURANT_TAKEOUT_USE_CONFIG[num(it?.id)])) &&
+        num(it?.count) > 0 &&
+        !it?.locked &&
+        !it?.is_locked
     );
+    if (!items.length) return 0;
+
+    const selfGid = num(this.client.gid);
     let used = 0;
     for (const it of items) {
       if (this.isBusyPaused()) break;
       const id = num(it.id);
       const count = Math.max(1, num(it.count));
-      await this.guard.waitAction();
-      try {
-        const itemPayload = { id, count };
-        const uidStr = it.uid != null ? String(it.uid).trim() : '';
-        if (uidStr && uidStr !== '0') itemPayload.uid = uidStr;
-        await this.client.call(ITEM_SVC, 'Use', { item: itemPayload });
+      const useConfigId = RESTAURANT_TAKEOUT_USE_CONFIG[id] || 0;
+      const uidStr = it.uid != null ? String(it.uid).trim() : '';
+      const hasUid = Boolean(uidStr && uidStr !== '0');
+      const candidates = useConfigId > 0
+        ? [
+            hasUid && selfGid > 0 ? { item: { id, uid: uidStr, count }, target: { host_gid: selfGid, use_config_id: useConfigId } } : null,
+            hasUid ? { item: { id, uid: uidStr, count }, target: { use_config_id: useConfigId } } : null,
+            selfGid > 0 ? { item: { id, uid: String(id), count }, target: { host_gid: selfGid, use_config_id: useConfigId } } : null,
+            selfGid > 0 ? { item: { id, count }, target: { host_gid: selfGid, use_config_id: useConfigId } } : null,
+            { item: { id, count }, target: { use_config_id: useConfigId } },
+          ].filter(Boolean)
+        : [
+            hasUid ? { item: { id, uid: uidStr, count } } : { item: { id, count } },
+          ];
+
+      let ok = false;
+      let lastErr = null;
+      for (const payload of candidates) {
+        if (this.isBusyPaused()) break;
+        await this.guard.waitAction();
+        try {
+          await this.client.call(ITEM_SVC, 'Use', payload);
+          ok = true;
+          break;
+        } catch (e) {
+          lastErr = e;
+          const msg = String(e?.message || e || '');
+          if (!msg.includes('1000020') && !msg.includes('1000019')) break;
+        }
+      }
+      if (ok) {
         used += count;
-      } catch (e) {
-        this.noteError(`使用外卖道具 #${id}`, e);
+      } else if (lastErr) {
+        this.noteError(`使用外卖道具 #${id}`, lastErr);
       }
     }
     return used;
+  }
+
+  // 7.5 自动摆放餐厅背包中的装饰花朵道具（大麦 6021 / 满堂红 6022 / 彩蝶迎宾 6023，对齐 qq-farm-bot-li PR#69）
+  async autoUseDecorItems() {
+    if (this.isBusyPaused()) return 0;
+    const bagItems = await this.getRestaurantBag();
+    const items = bagItems.filter(
+      (it) => RESTAURANT_DECOR_USE_CONFIG[num(it?.id)] && num(it?.count) > 0 && !it?.locked && !it?.is_locked
+    );
+    if (!items.length) return 0;
+
+    const selfGid = num(this.client.gid);
+    let placed = 0;
+    for (const it of items.slice(0, 3)) {
+      if (this.isBusyPaused()) break;
+      const id = num(it.id);
+      const useConfigId = RESTAURANT_DECOR_USE_CONFIG[id];
+      const name = RESTAURANT_DECOR_NAMES[id] || `装饰#${id}`;
+      const uidStr = it.uid != null ? String(it.uid).trim() : '';
+      const hasUid = Boolean(uidStr && uidStr !== '0');
+      const candidates = [
+        hasUid && selfGid > 0 ? { item: { id, uid: uidStr, count: 1 }, target: { host_gid: selfGid, use_config_id: useConfigId } } : null,
+        hasUid ? { item: { id, uid: uidStr, count: 1 }, target: { use_config_id: useConfigId } } : null,
+        selfGid > 0 ? { item: { id, count: 1 }, target: { host_gid: selfGid, use_config_id: useConfigId } } : null,
+        { item: { id, count: 1 }, target: { use_config_id: useConfigId } },
+      ].filter(Boolean);
+
+      let reply = null;
+      let lastErr = null;
+      for (const payload of candidates) {
+        if (this.isBusyPaused()) break;
+        await this.guard.waitAction();
+        try {
+          reply = await this.client.call(ITEM_SVC, 'Use', payload);
+          break;
+        } catch (e) {
+          lastErr = e;
+          const msg = String(e?.message || e || '');
+          if (!msg.includes('1000020') && !msg.includes('1020001')) break;
+        }
+      }
+      if (reply) {
+        const usedCount = (reply?.used_items || []).reduce((sum, r) => sum + num(r?.count), 0);
+        const placedSocial = Array.isArray(reply?.restaurant?.social_items) ? reply.restaurant.social_items.length : 0;
+        if (usedCount > 0 || placedSocial > 0 || (reply?.items || []).length > 0) {
+          placed += 1;
+          this.log(`[餐厅] 自动摆放餐厅装饰：${name}`);
+        }
+      } else if (lastErr) {
+        const msg = String(lastErr?.message || lastErr || '');
+        if (!/1000020|1020001|摆放|次数|位置|已满/.test(msg)) {
+          this.noteError(`摆放装饰(${name})`, lastErr);
+        }
+        break;
+      }
+    }
+    return placed;
   }
 
   // 8. 自动领取餐厅三活动奖励（开业大吉 + 爆单计划免费档 + 餐厅相聚已达标档）
@@ -1265,9 +1520,9 @@ export class RestaurantActions {
               )
             : []),
         ];
+        const claimableTierIds = [];
         const seenTierIds = new Set();
         for (const { tier, groupUnlocked } of rawEntries) {
-          if (this.isBusyPaused()) break;
           const tierId = num(tier?.tier_id);
           if (tierId <= 0 || seenTierIds.has(tierId)) continue;
           const blockKey = `${actId}:gf:${tierId}`;
@@ -1277,32 +1532,66 @@ export class RestaurantActions {
           const canClaim = tier?.claimable === true || (num(tier?.state) === 2 && reached);
           if (!canClaim) continue;
           seenTierIds.add(tierId);
+          claimableTierIds.push(tierId);
+        }
+
+        if (claimableTierIds.length > 0 && !this.isBusyPaused()) {
+          const countClaimed = (reply, fallbackCount) => {
+            const rsp = reply?.growth_fund_claim || reply || {};
+            const claimedList = rsp.claimed_tier_ids || rsp.claimed_tiers || reply?.claimed_tier_ids || reply?.claimed_tiers || [];
+            const awardList = rsp.awards || rsp.rewards || reply?.awards || reply?.rewards || [];
+            if (Array.isArray(claimedList) && claimedList.length > 0) return claimedList.length;
+            if (Array.isArray(awardList) && awardList.length > 0) return fallbackCount;
+            return 0;
+          };
+
+          // 优先一键领取全部已达标免费档（不传 growth_fund_claim），未确认时回退逐档领取
+          let batchClaimed = 0;
           await this.guard.waitAction();
           try {
-            const reply = await this.client.call(
+            const batchReply = await this.client.call(
               ACTIVITY_SVC,
               'Operate',
-              { id: actId, cmd: 76, growth_fund_claim: { tier_id: tierId } },
+              { id: actId, cmd: 76 },
               15000,
               {
                 reqType: 'gamepb.activitypb.RestaurantOperateRequest',
                 respType: 'gamepb.activitypb.ActivityOperateReply',
               }
             );
-            const rsp = reply?.growth_fund_claim || reply || {};
-            const claimedList = rsp.claimed_tier_ids || rsp.claimed_tiers || reply?.claimed_tier_ids || reply?.claimed_tiers || [];
-            const awardList = rsp.awards || rsp.rewards || reply?.awards || reply?.rewards || [];
-            const claimedCount = Array.isArray(claimedList) && claimedList.length > 0
-              ? claimedList.length
-              : (Array.isArray(awardList) && awardList.length > 0 ? 1 : 0);
-            if (claimedCount > 0) {
-              total += claimedCount;
-            } else {
-              this.blockedEventClaims.set(blockKey, now + 30 * 60_000);
-            }
+            batchClaimed = countClaimed(batchReply, claimableTierIds.length);
+            if (batchClaimed > 0) total += batchClaimed;
           } catch (e) {
-            if (!isBusyError(e)) this.blockedEventClaims.set(blockKey, now + 30 * 60_000);
-            this.noteError('爆单计划领奖', e);
+            if (isBusyError(e)) this.noteError('爆单计划领奖', e);
+          }
+
+          if (batchClaimed === 0 && !this.isBusyPaused()) {
+            for (const tierId of claimableTierIds) {
+              if (this.isBusyPaused()) break;
+              const blockKey = `${actId}:gf:${tierId}`;
+              await this.guard.waitAction();
+              try {
+                const reply = await this.client.call(
+                  ACTIVITY_SVC,
+                  'Operate',
+                  { id: actId, cmd: 76, growth_fund_claim: { tier_id: tierId } },
+                  15000,
+                  {
+                    reqType: 'gamepb.activitypb.RestaurantOperateRequest',
+                    respType: 'gamepb.activitypb.ActivityOperateReply',
+                  }
+                );
+                const claimedCount = countClaimed(reply, 1);
+                if (claimedCount > 0) {
+                  total += claimedCount;
+                } else {
+                  this.blockedEventClaims.set(blockKey, now + 30 * 60_000);
+                }
+              } catch (e) {
+                if (!isBusyError(e)) this.blockedEventClaims.set(blockKey, now + 30 * 60_000);
+                this.noteError('爆单计划领奖', e);
+              }
+            }
           }
         }
       }
@@ -2111,7 +2400,7 @@ export class RestaurantActions {
   }
 
   async runRoutine() {
-    if (!CONFIG.farm.autoRestaurant || !this.isUnlocked()) return 0;
+    if (!this.isUnlocked()) return 0;
     if (this.isBusyPaused()) return 0;
 
     let entered = false;
@@ -2144,7 +2433,7 @@ export class RestaurantActions {
       };
 
       let initialOrderActivity = (restaurant?.open_orders || []).length > 0;
-      if (CONFIG.farm.restaurantAutoOrders && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
         try {
           const n = await this.autoOrders(restaurant);
           if (n > 0) {
@@ -2154,7 +2443,7 @@ export class RestaurantActions {
           }
         } catch (e) { this.noteError('上菜/结账', e); }
       }
-      if (CONFIG.farm.restaurantAutoRestock && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
         try {
           const emptyCount = this.countEmptySlots(restaurant);
           if (emptyCount > 0) {
@@ -2172,71 +2461,79 @@ export class RestaurantActions {
           if (n > 0) { summary.push('补货'); totalOps += n; }
         } catch (e) { this.noteError('补货', e); }
       }
-      if (CONFIG.farm.restaurantAutoResearch && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
         try {
           const name = await this.autoResearch(await getRecipeOverviewOnce(), num(restaurant?.profile?.level));
           if (name) { summary.push(`研发${name}`); totalOps += 1; }
         } catch (e) { this.noteError('研发', e); }
       }
-
-      if (CONFIG.farm.restaurantAutoSocial && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
         try {
           const n = await this.autoCleanOwn(restaurant);
           if (n > 0) { summary.push('清自家垃圾/道具'); totalOps += n; }
         } catch (e) { this.noteError('清理自家', e); }
       }
-      if (CONFIG.farm.restaurantAutoStaffClaim && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
         try {
           const n = await this.autoStaffClaim();
           if (n > 0) { summary.push('领兼职工资'); totalOps += n; }
         } catch (e) { this.noteError('领兼职工资', e); }
       }
-      if (CONFIG.farm.restaurantAutoHire && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
         try {
           const n = await this.autoHire();
           if (n > 0) { summary.push('雇佣员工'); totalOps += n; }
         } catch (e) { this.noteError('雇佣员工', e); }
       }
-      if (CONFIG.farm.restaurantAutoUseTakeout && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
+        try {
+          const n = await this.autoBuyChefVoucherGoods();
+          if (n > 0) { summary.push('厨神券购买'); totalOps += n; }
+        } catch (e) { this.noteError('厨神券购买', e); }
+      }
+      if (!this.isBusyPaused()) {
         try {
           const n = await this.autoUseTakeout();
           if (n > 0) { summary.push('使用外卖'); totalOps += n; }
         } catch (e) { this.noteError('使用外卖', e); }
       }
-      if (CONFIG.farm.restaurantEventClaim && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
+        try {
+          const n = await this.autoUseDecorItems();
+          if (n > 0) { summary.push('摆放餐厅装饰'); totalOps += n; }
+        } catch (e) { this.noteError('摆放餐厅装饰', e); }
+      }
+      if (!this.isBusyPaused()) {
         try {
           const n = await this.claimEvents();
           if (n > 0) { summary.push('活动领奖'); totalOps += n; }
         } catch (e) { this.noteError('活动领奖', e); }
       }
-      if (CONFIG.farm.restaurantAutoTasks && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
         try {
           const n = await this.claimTasks();
           if (n > 0) { summary.push('任务领奖'); totalOps += n; }
         } catch (e) { this.noteError('任务领奖', e); }
       }
-      if (CONFIG.farm.restaurantAutoDailyGift && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
         try {
           const n = await this.claimDailyGift();
           if (n > 0) { summary.push('每日礼包'); totalOps += n; }
         } catch (e) { this.noteError('每日礼包', e); }
       }
-      if (CONFIG.farm.restaurantAutoShare && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
         try {
           const n = await this.claimShareGift();
           if (n > 0) { summary.push('分享礼包'); totalOps += n; }
         } catch (e) { this.noteError('分享礼包', e); }
       }
-
-      if (CONFIG.farm.restaurantAutoBuyVoucherDecor && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
         try {
           const n = await this.autoBuyVoucherDecor();
           if (n > 0) { summary.push('点券购装扮'); totalOps += n; }
         } catch (e) { this.noteError('点券购装扮', e); }
       }
-
-      let walletBalance = null;
-      if (CONFIG.farm.restaurantAutoBuild && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
         try {
           let buildCount = 0;
           const wallet = { balance: await this.getItemBalance(FOOD_COIN_ID) };
@@ -2262,7 +2559,7 @@ export class RestaurantActions {
                 }
               }
             }
-            if (CONFIG.farm.restaurantAutoSkin && !this.isBusyPaused()) {
+            if (!this.isBusyPaused()) {
               buildCount += await this.autoApplyBestSkins(restaurant, inventoryReply, wallet);
             }
           }
@@ -2272,7 +2569,6 @@ export class RestaurantActions {
             buildCount += moved;
             await sleep(200);
           }
-          walletBalance = wallet.balance;
           if (buildCount > 0) {
             summary.push('装修推进');
             totalOps += buildCount;
@@ -2283,7 +2579,7 @@ export class RestaurantActions {
       }
 
       // 订单多轮复查（最多 3 轮，避免请求风暴；仅在当前存在在途订单或刚处理过订单时执行）
-      if (CONFIG.farm.restaurantAutoOrders && initialOrderActivity && !this.isBusyPaused()) {
+      if (initialOrderActivity && !this.isBusyPaused()) {
         let extraOrders = 0;
         for (let round = 0; round < MAX_ORDER_POLL_ROUNDS && !this.isBusyPaused(); round++) {
           await sleep(1500);
@@ -2322,8 +2618,7 @@ export class RestaurantActions {
 
   // 独立好友餐厅巡查（对齐好友农场 / 好友牧场：偷师、蹭饭、帮清理垃圾，结束后切回农场场景 1）
   async runFriendRestaurantRoutine() {
-    if (!CONFIG.farm.visitFriendRestaurant || !this.isUnlocked()) return 0;
-    if (!CONFIG.farm.restaurantAutoStudy && !CONFIG.farm.restaurantAutoSocial) return 0;
+    if (!this.isUnlocked()) return 0;
     if (this.isBusyPaused()) return 0;
 
     let entered = false;
@@ -2346,7 +2641,7 @@ export class RestaurantActions {
       const friends = await this.getFilteredFriends();
       const summary = [];
 
-      if (CONFIG.farm.restaurantAutoStudy && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
         try {
           const studyRes = await this.autoStudy(friends, restaurantLevel);
           if (studyRes) {
@@ -2358,7 +2653,7 @@ export class RestaurantActions {
         }
       }
 
-      if (CONFIG.farm.restaurantAutoSocial && !this.isBusyPaused()) {
+      if (!this.isBusyPaused()) {
         try {
           const { mooched, helped } = await this.autoFriendSocial(friends);
           if (mooched > 0) { totalOps += mooched; }

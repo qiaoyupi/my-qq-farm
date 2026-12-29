@@ -84,7 +84,7 @@ export class FriendActions {
       };
       this.operationLimits.set(id, data);
     }
-    if (CONFIG.farm.stopHelpWhenExpLimit && this.canGetHelpExp) {
+    if (this.canGetHelpExp) {
       const helpLimits = HELP_LIMIT_OP_IDS.map((id) => this.operationLimits.get(id)).filter(Boolean);
       if (
         helpLimits.length > 0 &&
@@ -98,14 +98,11 @@ export class FriendActions {
   markHelpExpLimitReached() {
     if (!this.canGetHelpExp) return;
     this.canGetHelpExp = false;
-    const suffix = CONFIG.farm.helpProtectDogIgnoreExpLimit
-      ? '（已确认养护主犬的好友仍继续帮扶刷礼包，跨日全量恢复）'
-      : '（跨日自动恢复）';
-    this.log(`[好友农场] 今日帮扶经验已达上限，停止普通好友纯帮扶进门${suffix}`);
+    this.log('[好友农场] 今日帮扶经验已达上限，停止普通好友纯帮扶进门（已确认养护主犬的好友仍继续帮扶刷礼包，跨日全量恢复）');
   }
 
   async checkExpGainAfterHelp(beforeExp) {
-    if (!CONFIG.farm.stopHelpWhenExpLimit || !this.canGetHelpExp) return;
+    if (!this.canGetHelpExp) return;
     if (beforeExp <= 0) return;
     await sleep(200);
     const afterExp = Number(this.client.userInfo?.exp || 0);
@@ -115,13 +112,11 @@ export class FriendActions {
   }
 
   isHelpAllowed() {
-    return Boolean(CONFIG.farm.helpFriends) && (!CONFIG.farm.stopHelpWhenExpLimit || this.canGetHelpExp);
+    return this.canGetHelpExp;
   }
 
   isHelpAllowedForFriend(gid, enterReply = null) {
-    if (!CONFIG.farm.helpFriends) return false;
     if (this.isHelpAllowed()) return true;
-    if (!CONFIG.farm.helpProtectDogIgnoreExpLimit) return false;
     if (enterReply) {
       const dogInfo = enterReply.brief_dog_info ?? enterReply.briefDogInfo;
       if (Number(dogInfo?.dog_id ?? dogInfo?.dogId ?? 0) === PROTECT_DOG_ID) return true;
@@ -130,30 +125,13 @@ export class FriendActions {
   }
 
   async runRoutine(force = false) {
-    if (!CONFIG.farm.autoAcceptFriends && !CONFIG.farm.helpFriends && !CONFIG.farm.stealFriends) {
-      return { visited: 0, totalHelp: 0, totalSteal: 0 };
-    }
-
     if (!force && Date.now() - this.lastRunAt < SCAN_INTERVAL_MS) {
       return { visited: 0, totalHelp: 0, totalSteal: 0 };
     }
     this.lastRunAt = Date.now();
     this.checkDailyReset();
 
-    if (CONFIG.farm.autoAcceptFriends) {
-      await this.acceptApplications().catch((e) => this.log(`处理好友申请失败: ${e.message}`, 'WARN'));
-    }
-
-    if (!CONFIG.farm.helpFriends && !CONFIG.farm.stealFriends) {
-      return { visited: 0, totalHelp: 0, totalSteal: 0 };
-    }
-    const canBypassHelpLimit =
-      Boolean(CONFIG.farm.helpFriends) &&
-      Boolean(CONFIG.farm.helpProtectDogIgnoreExpLimit) &&
-      this.hasAnyProtectDog();
-    if (!CONFIG.farm.stealFriends && !this.isHelpAllowed() && !canBypassHelpLimit) {
-      return { visited: 0, totalHelp: 0, totalSteal: 0 };
-    }
+    await this.acceptApplications().catch((e) => this.log(`处理好友申请失败: ${e.message}`, 'WARN'));
 
     const allFriends = await fetchFriends(this.client, 1, this.log).catch((e) => {
       this.log(`获取好友列表失败: ${e.message}`, 'WARN');
@@ -168,20 +146,18 @@ export class FriendActions {
           .map((f) => {
             const p = f.plant;
             if (!p) return null;
-            const canSteal = CONFIG.farm.stealFriends && Number(p.steal_plant_num || 0) > 0;
+            const canSteal = Number(p.steal_plant_num || 0) > 0;
             const canHelp =
               this.isHelpAllowedForFriend(f.gid) &&
               (Number(p.dry_num || 0) > 0 || Number(p.weed_num || 0) > 0 || Number(p.insect_num || 0) > 0);
             return canSteal || canHelp ? { friend: f, canSteal, canHelp } : null;
           })
           .filter(Boolean)
-      : allFriends
-          .map((f) => ({
-            friend: f,
-            canSteal: Boolean(CONFIG.farm.stealFriends),
-            canHelp: this.isHelpAllowedForFriend(f.gid),
-          }))
-          .filter((item) => item.canSteal || item.canHelp);
+      : allFriends.map((f) => ({
+          friend: f,
+          canSteal: true,
+          canHelp: this.isHelpAllowedForFriend(f.gid),
+        }));
 
     if (!candidates.length) return { visited: 0, totalHelp: 0, totalSteal: 0 };
 
@@ -272,7 +248,7 @@ export class FriendActions {
             farmIds.push(id);
           }
         }
-        if (CONFIG.farm.stealFriends && currentPhase === PHASE_MATURE && plant.stealable) {
+        if (currentPhase === PHASE_MATURE && plant.stealable) {
           stealIds.push(id);
         }
       }

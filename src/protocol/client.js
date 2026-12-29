@@ -18,6 +18,7 @@ export class FarmClient {
     this.gid = 0;
     this.openId = '';
     this.unlockedSceneIds = [1];
+    this.currentSceneId = 1;
     this.userInfo = null;
     this.pending = new Map();
     this.hbTimer = null;
@@ -330,9 +331,11 @@ export class FarmClient {
   }
 
   async switchScene(globalSceneId = 1) {
+    const sceneId = Number(globalSceneId) || 1;
     const reply = await this.call('gamepb.globalscenepb.GlobalSceneService', 'PlayerSceneLogin', {
-      global_scene_id: Number(globalSceneId) || 1,
+      global_scene_id: sceneId,
     }, 20000);
+    this.currentSceneId = sceneId;
     if (reply?.server_time) {
       this.syncServerTime(reply.server_time);
     }
@@ -795,7 +798,7 @@ export class FarmClient {
         if (Notify) {
           const n = Notify.decode(ev.body);
           if (n.task_info && typeof this.onTaskInfoNotify === 'function') {
-            this.onTaskInfoNotify(n.task_info);
+            this.onTaskInfoNotify(n.task_info, { globalSceneId: this.currentSceneId });
           }
         }
       }

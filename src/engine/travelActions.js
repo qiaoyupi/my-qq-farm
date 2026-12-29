@@ -127,7 +127,6 @@ export class TravelActions {
   }
 
   async runRoutine() {
-    if (!CONFIG.farm.autoPetTravel) return;
     if (Date.now() - this.lastRunAt < TRAVEL_INTERVAL_MS) return;
     this.lastRunAt = Date.now();
 
@@ -209,9 +208,7 @@ export class TravelActions {
     if (Date.now() - this.lastBookCheckAt >= BOOK_CHECK_INTERVAL_MS) {
       this.lastBookCheckAt = Date.now();
       summary.book += await this.claimBookProgress(catalog);
-      if (CONFIG.farm.travelAutoActivateCollection) {
-        await this.runCollectionAutomation(summary);
-      }
+      await this.runCollectionAutomation(summary);
     }
 
     // 7. 自动派宠物犬出游
@@ -634,7 +631,7 @@ export class TravelActions {
 
     for (const f of foods) {
       if (f.owned > 0) return f;
-      if (CONFIG.farm.travelBuyFoodGold && f.goodsId > 0 && f.currencyId === '1001') {
+      if (f.goodsId > 0 && f.currencyId === '1001') {
         return f;
       }
     }
@@ -674,7 +671,7 @@ export class TravelActions {
           chosenDog = dog;
           break;
         }
-        if (!CONFIG.farm.travelGuardSwap || triedWithdraw.has(dog.id)) continue;
+        if (triedWithdraw.has(dog.id)) continue;
         triedWithdraw.add(dog.id);
         await this.guard.waitAction();
         try {
@@ -719,7 +716,7 @@ export class TravelActions {
     let availableOwned = food.owned;
 
     if (availableOwned < targetCount) {
-      if (CONFIG.farm.travelBuyFoodGold && food.goodsId > 0 && food.currencyId === '1001') {
+      if (food.goodsId > 0 && food.currencyId === '1001') {
         const needBuy = Math.min(targetCount - availableOwned, food.oneBuyCount || 99);
         if (needBuy > 0) {
           await this.guard.waitAction();
@@ -807,7 +804,7 @@ export class TravelActions {
     }
 
     // 4. 出发成功后，若农场守护位空缺，派另一只狗接替看护
-    if (CONFIG.farm.travelGuardSwap && (!guardBefore || withdrawnDogId)) {
+    if (!guardBefore || withdrawnDogId) {
       await this.guard.waitAction();
       const freshGuard = await this.readGuardDogId();
       if (!freshGuard) {

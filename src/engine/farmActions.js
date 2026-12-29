@@ -437,8 +437,8 @@ export class FarmActions {
       }
     }
 
-    // 2. 仍有空地且开启自动买种时，去种子商店补买种植
-    if (remaining.length > 0 && CONFIG.farm.autoBuySeed) {
+    // 2. 仍有空地时，去种子商店补买种植
+    if (remaining.length > 0) {
       const preferredSeedId = Number(CONFIG.farm.defaultSeedId || 0);
       try {
         const shop = await this.client.call(SHOP_SVC, 'ShopInfo', { shop_id: 2 });
