@@ -210,7 +210,7 @@ export class FriendActions {
     }
 
     if (totalHelp > 0 || totalSteal > 0) {
-      this.log('[好友农场] 农场巡查完');
+      this.log('[好友农场] 巡查完');
     }
     return { visited, totalHelp, totalSteal };
   }

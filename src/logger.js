@@ -3,7 +3,7 @@ import path from 'node:path';
 import util from 'node:util';
 
 const MAX_LOGS = 200;
-const LOG_RETENTION_DAYS = 7;
+const LOG_RETENTION_DAYS = 1;
 const LOG_DIR = path.resolve(process.cwd(), 'logs');
 const logs = [];
 let installed = false;
@@ -192,10 +192,17 @@ function formatConsoleLine(ts, level, rawBody) {
   return `${timeStr} ${lvlStr} ${tagStr} ${bodyStr}`;
 }
 
+const ROUTINE_FILE_ONLY_RE = /^\[(农田|牧场|餐厅)\]\s*已处理$|^\[(好友农场|好友牧场|好友餐厅)\]\s*巡查完$/;
+
+function isFileOnlyRoutine(level, rawBody) {
+  return level === 'INFO' && ROUTINE_FILE_ONLY_RE.test(String(rawBody || '').trim());
+}
+
 function pushAndPrint(plainLine, consoleLine, level, date, rawBody) {
+  appendLogFile(date, level, rawBody);
+  if (isFileOnlyRoutine(level, rawBody)) return;
   logs.push(plainLine);
   if (logs.length > MAX_LOGS) logs.shift();
-  appendLogFile(date, level, rawBody);
   if (level === 'ERROR') rawConsole.error(consoleLine);
   else if (level === 'WARN') rawConsole.warn(consoleLine);
   else rawConsole.log(consoleLine);

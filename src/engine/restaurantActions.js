@@ -25,6 +25,41 @@ const STUDY_BLOCK_MS = 6 * 60 * 60_000;
 const MAX_BUILD_ROUNDS = 6;
 const MAX_ORDER_POLL_ROUNDS = 3;
 const MAX_STUDY_SLOTS = 3;
+const MAX_RECIPE_TRIALS_PER_ROUND = 2;
+const MAX_RECIPE_TRIAL_FAILS = 3;
+const RECIPE_TRIAL_MAX_INGREDIENTS = 4;
+
+function parseIngredientIds(text) {
+  if (!text) return [];
+  const seen = new Set();
+  const out = [];
+  for (const part of String(text).split(';')) {
+    const id = Number(part.trim());
+    if (Number.isFinite(id) && id > 0 && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function sanitizeIngredientList(list, maxLen = RECIPE_TRIAL_MAX_INGREDIENTS) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const id = num(raw);
+    if (id > 0 && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+      if (out.length >= maxLen) break;
+    }
+  }
+  return out;
+}
+
+function comboKey(ids) {
+  return [...ids].map((id) => num(id)).filter((id) => id > 0).sort((a, b) => a - b).join(',');
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -250,6 +285,7 @@ export class RestaurantActions {
     this.placementBlockedUntil = 0;
     this.failedPlacementSlots = new Map();
     this.blockedResearch = new Map();
+    this.recipeTrials = new Map();
     this.studyBlocked = new Map();
     this.friendVisitBlocked = new Map();
     this.lastKnownLevel = 0;
@@ -569,42 +605,160 @@ export class RestaurantActions {
     return count;
   }
 
-  // 3. 自动研发新菜谱（允许美食金币 1034 与点券 1002，绝不花钻石 1004）
-  async autoResearch(overviewInput = null) {
+  // 3. 自动试配并研发新菜谱（对齐 qq-farm-bot-li PR#68：TrialRecipe + 仅美食金币 RevealRecipe → ResearchRecipe，绝不花钻石 1004）
+  async autoResearch(overviewInput = null, restaurantLevelInput = 0) {
     const overview = overviewInput || (await this.getRecipeOverview());
     const rawRecipes = overview?.recipes || {};
     const recipes = Array.isArray(rawRecipes) ? rawRecipes : Object.values(rawRecipes);
-    const now = Date.now();
-    const balance = await this.getItemBalance(FOOD_COIN_ID);
-    const voucherSpendable = await this.getVoucherSpendable();
+    if (recipes.some((r) => num(r?.recipe_state) === 4)) return '';
 
-    for (const row of recipes) {
-      if (this.isBusyPaused()) break;
-      if (!row || num(row.recipe_state) !== 1) continue;
-      const dishId = num(row.dish_id);
-      if ((this.blockedResearch.get(dishId) || 0) > now) continue;
-      const dish = TABLES.dishMap.get(dishId);
-      if (!dish || dish.dish_type === '配餐') continue;
-      const costs = parseCosts(dish.research_cost);
-      if (hasForbiddenDecorCost(costs)) continue;
-      const coinCost = costs.find((c) => c.id === FOOD_COIN_ID)?.count || 0;
-      const voucherCost = costs.find((c) => c.id === VOUCHER_ID)?.count || 0;
-      if (coinCost > balance || voucherCost > voucherSpendable) continue;
+    const now = Date.now();
+    const restaurantLevel = restaurantLevelInput > 0 ? restaurantLevelInput : this.lastKnownLevel;
+    const candidates = recipes
+      .filter((row) => row && num(row.recipe_state) === 1)
+      .map((row) => {
+        const dishId = num(row.dish_id);
+        if (dishId <= 0 || (this.blockedResearch.get(dishId) || 0) > now) return null;
+        const dish = TABLES.dishMap.get(dishId);
+        if (!dish || dish.dish_type === '配餐') return null;
+        const reqLevel = parseCondition(dish.cond).restaurantLevel;
+        if (restaurantLevel > 0 && reqLevel > restaurantLevel) return null;
+        return { row, dishId, dish, reqLevel };
+      })
+      .filter(Boolean)
+      .sort((a, b) => {
+        const ta = this.recipeTrials.get(a.dishId)?.lastTrialAt || 0;
+        const tb = this.recipeTrials.get(b.dishId)?.lastTrialAt || 0;
+        return (ta - tb) || (b.reqLevel - a.reqLevel) || (b.dishId - a.dishId);
+      });
+    if (!candidates.length) return '';
+
+    let balance = await this.getItemBalance(FOOD_COIN_ID);
+    const voucherSpendable = await this.getVoucherSpendable();
+    let attempts = 0;
+
+    for (const { row, dishId, dish } of candidates) {
+      if (this.isBusyPaused() || attempts >= MAX_RECIPE_TRIALS_PER_ROUND) break;
+      const baseCosts = parseCosts(dish.research_cost);
+      if (hasForbiddenDecorCost(baseCosts)) continue;
+      const baseCoinCost = baseCosts.find((c) => c.id === FOOD_COIN_ID)?.count || 0;
+      const baseVoucherCost = baseCosts.find((c) => c.id === VOUCHER_ID)?.count || 0;
+      if (baseCoinCost > balance || baseVoucherCost > voucherSpendable) continue;
+
+      const history = this.recipeTrials.get(dishId) || { failed: [], matches: [], known: null, lastTrialAt: 0 };
+      const targetCount = Math.min(
+        RECIPE_TRIAL_MAX_INGREDIENTS,
+        Math.max(1, num(dish.ingredient_count) || RECIPE_TRIAL_MAX_INGREDIENTS)
+      );
+      const isFailed = (ids) => {
+        const k = comboKey(ids);
+        return history.failed.some((f) => comboKey(f) === k);
+      };
+
+      // 可揭示提示时仅在提示费用严格为美食金币(1034)且余额充足时调用 RevealRecipe（绝不花点券/钻石）
+      if (!history.known && row.trial_progress?.can_reveal === true && !this.isBusyPaused()) {
+        const hintCosts = parseCosts(dish.hint_cost);
+        const hintAllowed = hintCosts.every((c) => c.id === FOOD_COIN_ID);
+        const hintCoinCost = hintCosts.find((c) => c.id === FOOD_COIN_ID)?.count || 0;
+        if (hintAllowed && hintCoinCost <= balance) {
+          await this.guard.waitAction();
+          try {
+            const revealReply = await this.rpc('RestaurantRecipeService', 'RevealRecipe', { dish_id: dishId });
+            const revealed = sanitizeIngredientList(revealReply?.ingredient_ids, targetCount);
+            if (revealed.length > 0) {
+              history.known = revealed;
+              balance = Math.max(0, balance - hintCoinCost);
+              this.recipeTrials.set(dishId, history);
+            }
+          } catch (e) {
+            if (isBusyError(e)) {
+              this.noteError(`提示菜谱 ${dish.name}`, e);
+              break;
+            }
+          }
+        }
+      }
+
+      let ingredientIds = null;
+      const serverHint = sanitizeIngredientList(row.trial_progress?.ingredient_ids, targetCount);
+      if (history.known && history.known.length > 0 && !isFailed(history.known)) {
+        ingredientIds = history.known;
+      } else if (serverHint.length > 0 && !isFailed(serverHint)) {
+        ingredientIds = serverHint;
+      } else if (history.failed.length < MAX_RECIPE_TRIAL_FAILS) {
+        const pool = parseIngredientIds(dish.candidate_ingredients);
+        const triedSet = new Set(history.failed.flat());
+        const matchSet = new Set(history.matches);
+        const fresh = pool.filter((id) => !triedSet.has(id) && !matchSet.has(id));
+        const picked = sanitizeIngredientList([...history.matches, ...fresh], targetCount);
+        if (picked.length < targetCount) {
+          for (const id of pool) {
+            if (!picked.includes(id)) {
+              picked.push(id);
+              if (picked.length >= targetCount) break;
+            }
+          }
+        }
+        if (picked.length > 0 && !isFailed(picked)) {
+          ingredientIds = picked;
+        }
+      }
+      if (!ingredientIds || !ingredientIds.length) continue;
+
+      attempts += 1;
+      history.lastTrialAt = Date.now();
+      this.recipeTrials.set(dishId, history);
 
       await this.guard.waitAction();
       try {
+        const trialReply = await this.rpc('RestaurantRecipeService', 'TrialRecipe', {
+          dish_id: dishId,
+          ingredient_ids: ingredientIds,
+        });
+        if (!trialReply?.matched) {
+          for (const slot of Array.isArray(trialReply?.slots) ? trialReply.slots : []) {
+            const sid = num(slot?.ingredient_id);
+            if (slot?.match === true && sid > 0 && !history.matches.includes(sid)) {
+              history.matches.push(sid);
+            }
+          }
+          history.failed.push(ingredientIds);
+          this.recipeTrials.set(dishId, history);
+          continue;
+        }
+
+        history.known = ingredientIds;
+        this.recipeTrials.set(dishId, history);
+
+        const actualCosts = Array.isArray(trialReply.research_cost) && trialReply.research_cost.length > 0
+          ? trialReply.research_cost
+              .map((c) => ({ id: num(c?.id ?? c?.item_id), count: num(c?.count) }))
+              .filter((c) => c.id > 0 && c.count > 0)
+          : baseCosts;
+        if (hasForbiddenDecorCost(actualCosts)) continue;
+        const coinCost = actualCosts.find((c) => c.id === FOOD_COIN_ID)?.count || 0;
+        const voucherCost = actualCosts.find((c) => c.id === VOUCHER_ID)?.count || 0;
+        if (coinCost > balance || voucherCost > voucherSpendable) continue;
+
+        await this.guard.waitAction();
         const reply = await this.rpc('RestaurantRecipeService', 'ResearchRecipe', { dish_id: dishId });
-        if (num(reply?.recipe?.recipe_state) === 4) {
+        const newState = num(reply?.recipe?.recipe_state);
+        if (newState === 2 || newState === 4) {
+          this.recipeTrials.delete(dishId);
           this.log(`[餐厅] 开始研发新菜谱：${dish.name}`);
           return dish.name;
         }
       } catch (e) {
+        if (isBusyError(e)) {
+          this.noteError(`研发 ${dish.name}`, e);
+          break;
+        }
         const msg = String(e?.message || e || '');
         if (msg.includes('1054208') || msg.includes('请先试配成功')) {
-          this.blockedResearch.set(dishId, now + 6 * 60 * 60_000);
+          this.blockedResearch.set(dishId, now + 10 * 60_000);
           continue;
         }
-        if (!isBusyError(e)) this.blockedResearch.set(dishId, now + 10 * 60_000);
+        this.blockedResearch.set(dishId, now + 10 * 60_000);
         this.noteError(`研发 ${dish.name}`, e);
       }
     }
@@ -2020,7 +2174,7 @@ export class RestaurantActions {
       }
       if (CONFIG.farm.restaurantAutoResearch && !this.isBusyPaused()) {
         try {
-          const name = await this.autoResearch(await getRecipeOverviewOnce());
+          const name = await this.autoResearch(await getRecipeOverviewOnce(), num(restaurant?.profile?.level));
           if (name) { summary.push(`研发${name}`); totalOps += 1; }
         } catch (e) { this.noteError('研发', e); }
       }
@@ -2152,15 +2306,7 @@ export class RestaurantActions {
       }
 
       if (summary.length > 0) {
-        this.log('[餐厅] 批量处理完了');
-      }
-      const emptySlots = this.countEmptySlots(restaurant);
-      const statusKey = `${emptySlots}`;
-      if (statusKey !== this.lastStatusKey || Date.now() - this.lastStatusLogAt >= 30 * 60_000) {
-        const balance = walletBalance !== null ? walletBalance : await this.getItemBalance(FOOD_COIN_ID);
-        this.log(`[餐厅] 状态: 美食金币 ${balance} | 空槽位 ${emptySlots}`);
-        this.lastStatusKey = statusKey;
-        this.lastStatusLogAt = Date.now();
+        this.log('[餐厅] 已处理');
       }
     } catch (e) {
       this.noteError('巡查', e);
@@ -2222,7 +2368,7 @@ export class RestaurantActions {
         }
       }
       if (totalOps > 0) {
-        this.log('[好友餐厅] 餐厅巡查完');
+        this.log('[好友餐厅] 巡查完');
       }
     } catch (e) {
       this.noteError('好友餐厅巡查', e);

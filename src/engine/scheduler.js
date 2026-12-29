@@ -569,16 +569,7 @@ export class FarmScheduler {
     }
     this.nextFarmMatureAt = earliestMatureMs;
     if (opCount > 0) {
-      this.log('[农田] 批量处理完了');
-    }
-    const farmGold = Number(this.client.userInfo?.gold || 0);
-    const unlockedLands = this.lastLandCount;
-    const emptyLandCount = lands.filter((l) => l.isEmpty).length;
-    const farmStatusKey = `${unlockedLands}:${emptyLandCount}`;
-    if (farmStatusKey !== this.lastFarmStatusKey || Date.now() - this.lastFarmStatusLogAt >= 30 * 60_000) {
-      this.log(`[农田] 状态: 金币 ${farmGold} | 地块 ${unlockedLands} | 空地 ${emptyLandCount}`);
-      this.lastFarmStatusKey = farmStatusKey;
-      this.lastFarmStatusLogAt = Date.now();
+      this.log('[农田] 已处理');
     }
 
     return { lands, opCount, earliestMatureMs };
