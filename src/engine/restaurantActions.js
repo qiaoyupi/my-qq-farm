@@ -14,9 +14,10 @@ const ACTIVITY_SVC = 'gamepb.activitypb.ActivityService';
 
 const RESTAURANT_SHARE_ID = 204;
 const RESTAURANT_SHARE_DOC_ID = 3001;
-const VOUCHER_ID = 1002; // 点券（仅限白名单 restaurantAutoBuyVoucherDecor 使用）
+const VOUCHER_ID = 1002; // 点券（允许餐厅升级/扩建/装扮/换肤/购买家具，遵守保底）
+const DIAMOND_ID = 1004; // 钻石（全局绝对禁止自动消耗）
 const FOOD_COIN_ID = 1034; // 美食金币
-const FORBIDDEN_CURRENCY_IDS = new Set([1002, 1004]); // 常规操作绝不自动消耗点券/钻石（钻石 1004 全局绝对禁止）
+const FORBIDDEN_CURRENCY_IDS = new Set([VOUCHER_ID, DIAMOND_ID]); // 常规操作绝不自动消耗点券/钻石（钻石 1004 全局绝对禁止）
 const BUSY_PAUSE_MS = 30_000;
 const BUSY_LOG_GAP_MS = 60_000;
 const PLACEMENT_BACKOFF_MS = 10 * 60_000;
@@ -127,6 +128,17 @@ export function shopGoodsOf(goodsId) {
   return TABLES.shopGoodsMap.get(num(goodsId)) || null;
 }
 
+export function shopGoodsByItemId(itemId, shopId = null) {
+  const wanted = num(itemId);
+  if (!wanted) return null;
+  for (const goods of TABLES.shopGoodsMap.values()) {
+    if (num(goods?.item_id) !== wanted) continue;
+    if (shopId !== null && num(goods?.shop_id) !== num(shopId)) continue;
+    return goods;
+  }
+  return null;
+}
+
 export function schemeTablePositions() {
   const seen = new Set();
   const out = [];
@@ -154,6 +166,10 @@ function parseCosts(text) {
 
 function hasForbiddenCost(costs) {
   return (costs || []).some((c) => FORBIDDEN_CURRENCY_IDS.has(num(c?.id ?? c?.item_id)));
+}
+
+function hasForbiddenDecorCost(costs) {
+  return (costs || []).some((c) => num(c?.id ?? c?.item_id) === DIAMOND_ID);
 }
 
 function parseCondition(text) {
@@ -218,6 +234,7 @@ export class RestaurantActions {
     this.blockedResearch = new Map();
     this.studyBlocked = new Map();
     this.blockedShopGoods = new Map();
+    this.blockedSkins = new Map();
     this.blockedMallGoods = new Map();
     this.blockedEventClaims = new Map();
     this.shareGiftDoneDate = '';
@@ -501,7 +518,7 @@ export class RestaurantActions {
     return replaced;
   }
 
-  // 2. 自动补货（任一已解锁槽位库存低于阈值时优先一键补满，失败再降级逐槽补货）
+  // 2. 自动补货（对齐 qq-farm-bot-li 6e42242：服务端 RestockDish(all) 会报 1000020，直接逐槽位补货）
   async autoRestock(restaurant, thresholdPercent) {
     const slots = [
       ...(restaurant?.dish_slots?.main_slot || []),
@@ -514,18 +531,6 @@ export class RestaurantActions {
       return capacity > 0 && remaining <= Math.ceil((capacity * thresholdPercent) / 100);
     });
     if (!needSlots.length || this.isBusyPaused()) return 0;
-
-    await this.guard.waitAction();
-    try {
-      await this.rpc('RestaurantRecipeService', 'RestockDish', { all: {} });
-      return needSlots.length;
-    } catch (e) {
-      if (isBusyError(e)) {
-        this.noteError('一键补货', e);
-        return 0;
-      }
-      this.log(`[餐厅] 一键补货失败(${e?.message || e})，降级逐槽补货`, 'WARN');
-    }
 
     let count = 0;
     for (const slot of needSlots) {
@@ -546,13 +551,14 @@ export class RestaurantActions {
     return count;
   }
 
-  // 3. 自动研发新菜谱（仅花美食金币 1034，绝不花点券/钻石）
+  // 3. 自动研发新菜谱（允许美食金币 1034 与点券 1002，绝不花钻石 1004）
   async autoResearch(overviewInput = null) {
     const overview = overviewInput || (await this.getRecipeOverview());
     const rawRecipes = overview?.recipes || {};
     const recipes = Array.isArray(rawRecipes) ? rawRecipes : Object.values(rawRecipes);
     const now = Date.now();
     const balance = await this.getItemBalance(FOOD_COIN_ID);
+    const voucherSpendable = await this.getVoucherSpendable();
 
     for (const row of recipes) {
       if (this.isBusyPaused()) break;
@@ -562,9 +568,10 @@ export class RestaurantActions {
       const dish = TABLES.dishMap.get(dishId);
       if (!dish || dish.dish_type === '配餐') continue;
       const costs = parseCosts(dish.research_cost);
-      if (hasForbiddenCost(costs)) continue;
+      if (hasForbiddenDecorCost(costs)) continue;
       const coinCost = costs.find((c) => c.id === FOOD_COIN_ID)?.count || 0;
-      if (coinCost > balance) continue;
+      const voucherCost = costs.find((c) => c.id === VOUCHER_ID)?.count || 0;
+      if (coinCost > balance || voucherCost > voucherSpendable) continue;
 
       await this.guard.waitAction();
       try {
@@ -819,7 +826,7 @@ export class RestaurantActions {
     return { visited, mooched, helped };
   }
 
-  // 6. 自动雇佣员工（优先好友，绝不花点券/钻石）
+  // 6. 自动雇佣员工（优先好友，允许美食金币 1034 与点券 1002，绝不花钻石 1004）
   async autoHire() {
     const overview = await this.rpc(
       'RestaurantStaffService',
@@ -840,12 +847,17 @@ export class RestaurantActions {
       'GetStaffCandidatesResponse'
     );
     const candidates = Array.isArray(candReply?.candidates) ? candReply.candidates : [];
+    const voucherSpendable = await this.getVoucherSpendable();
     const safeCandidates = candidates.filter((r) => {
       if (num(r.state) !== 1 || num(r.target?.gid) <= 0) return false;
       const firstTier = (r.hire_costs || [])[0];
       if (!firstTier) return false;
       const tierCosts = firstTier.costs || (firstTier.cost ? [firstTier.cost] : []);
-      return !hasForbiddenCost(tierCosts);
+      if (hasForbiddenDecorCost(tierCosts)) return false;
+      const voucherCost = tierCosts
+        .filter((c) => num(c?.id ?? c?.item_id) === VOUCHER_ID)
+        .reduce((sum, c) => sum + num(c?.count), 0);
+      return voucherCost <= voucherSpendable;
     });
     const candidate = safeCandidates.find((r) => num(r.target?.source) === 2) || safeCandidates[0];
     if (!candidate) return 0;
@@ -1412,36 +1424,79 @@ export class RestaurantActions {
     return bought;
   }
 
-  // 先调用 PreviewSaveLayout 获取服务端校验后的 change，再调用 SaveLayout 保存（对齐 qq-farm-bot-render eea1913）
-  async saveLayoutWithPreview(layoutId, name, change) {
+  async getVoucherSpendable() {
+    const reserve = Math.max(0, Number(CONFIG.farm.restaurantVoucherMinReserve || 0));
+    const voucherBalance = await this.getItemBalance(VOUCHER_ID);
+    return Math.max(0, voucherBalance - reserve);
+  }
+
+  // 校验 PreviewSaveLayout 返回的费用：装修/换肤允许美食金币(1034)与点券(1002，遵守保底)，严禁钻石(1004)
+  async validateLayoutCosts(costs, wallet = null) {
+    if (hasForbiddenDecorCost(costs)) {
+      return { ok: false, coinCost: 0, voucherCost: 0, reason: '保存布局包含禁用货币(钻石)' };
+    }
+    const needed = new Map();
+    for (const row of costs || []) {
+      const id = num(row?.id ?? row?.item_id);
+      const count = num(row?.count);
+      if (id > 0 && count > 0) needed.set(id, (needed.get(id) || 0) + count);
+    }
+    let coinCost = 0;
+    let voucherCost = 0;
+    for (const [id, count] of needed) {
+      if (id === FOOD_COIN_ID) {
+        coinCost = count;
+        const bal = wallet ? wallet.balance : await this.getItemBalance(FOOD_COIN_ID);
+        if (bal < count) return { ok: false, coinCost, voucherCost, reason: '保存布局所需美食金币不足' };
+      } else if (id === VOUCHER_ID) {
+        voucherCost = count;
+        const spendable = await this.getVoucherSpendable();
+        if (spendable < count) return { ok: false, coinCost, voucherCost, reason: '保存布局所需点券不足(含保底)' };
+      } else {
+        const bal = await this.getItemBalance(id);
+        if (bal < count) return { ok: false, coinCost, voucherCost, reason: `保存布局所需道具 #${id} 不足` };
+      }
+    }
+    return { ok: true, coinCost, voucherCost, reason: '' };
+  }
+
+  // 先调用 PreviewSaveLayout 获取服务端校验后的 change 与费用，再调用 SaveLayout 保存（对齐 qq-farm-bot-render b24e193）
+  async saveLayoutWithPreview(layoutId, name, change, wallet = null) {
     await this.guard.waitAction();
     const preview = await this.rpc('RestaurantBuildService', 'PreviewSaveLayout', {
       layout_id: num(layoutId),
       change,
     });
+    const check = await this.validateLayoutCosts(preview?.costs, wallet);
+    if (!check.ok) throw new Error(check.reason || '保存布局所需货币不足');
     await this.guard.waitAction();
-    return this.rpc('RestaurantBuildService', 'SaveLayout', {
+    const res = await this.rpc('RestaurantBuildService', 'SaveLayout', {
       layout_id: num(layoutId),
       change: preview?.change || change,
       name: String(name || ''),
     });
+    if (wallet && check.coinCost > 0) {
+      wallet.balance = Math.max(0, wallet.balance - check.coinCost);
+    }
+    return { reply: res, coinCost: check.coinCost, voucherCost: check.voucherCost };
   }
 
-  // 11a. 自动摆放仓库中未摆放的桌椅（先过滤已占用坐标再从内向外探测，避免前 4 个坐标占满后漏扫后续空位）
-  async autoPlaceFurniture(restaurant, inventoryReply) {
+  // 11a. 单轮连续摆清仓库中所有未摆放的桌椅（先过滤已占用坐标再从内向外探测）
+  async autoPlaceFurniture(restaurant, inventoryReply, wallet = null) {
     if (Date.now() < this.placementBlockedUntil || this.isBusyPaused()) return 0;
     const layout = restaurant?.layout;
     if (!layout?.layout_id) return 0;
 
-    const placed = Array.isArray(layout.furnitures) ? layout.furnitures : [];
+    if (!Array.isArray(layout.furnitures)) layout.furnitures = [];
+    const placed = layout.furnitures;
     const placedIds = new Set(placed.map((row) => num(row?.instance_id)));
     const inventory = Array.isArray(inventoryReply?.furnitures) ? inventoryReply.furnitures : [];
-    const candidate = inventory.find((row) => {
+    const candidates = inventory.filter((row) => {
       if (!row || placedIds.has(num(row.instance_id))) return false;
       const cfg = furnitureOf(row.item_id);
       return cfg?.furniture_type === '桌椅' && num(row.instance_id) > 0;
     });
-    if (!candidate) return 0;
+    if (!candidates.length) return 0;
 
     const occupied = new Set(
       placed.map((row) => `${num(row?.placement?.position_x)}:${num(row?.placement?.position_y)}`)
@@ -1450,181 +1505,240 @@ export class RestaurantActions {
     const zoneId = num(existing?.zone_id) || 102;
     const defaultDir = num(existing?.direction) || 2;
     const layoutId = num(layout.layout_id);
-    const now = Date.now();
-
-    const freePositions = schemeTablePositions().filter((pos) => !occupied.has(`${pos.x}:${pos.y}`));
-    const probeQueue = [];
-    const seenProbe = new Set();
-    for (const pos of freePositions) {
-      const dir = Number.isFinite(pos.direction) ? pos.direction : defaultDir;
-      const k = `${pos.x}:${pos.y}:${dir}`;
-      if (!seenProbe.has(k)) {
-        seenProbe.add(k);
-        probeQueue.push({ x: pos.x, y: pos.y, dir });
-      }
-    }
-    for (const pos of freePositions) {
-      if (!Number.isFinite(defaultDir) || defaultDir === pos.direction) continue;
-      const k = `${pos.x}:${pos.y}:${defaultDir}`;
-      if (!seenProbe.has(k)) {
-        seenProbe.add(k);
-        probeQueue.push({ x: pos.x, y: pos.y, dir: defaultDir });
-      }
-    }
-
-    const unblockedProbes = probeQueue.filter(
-      (p) => (this.failedPlacementSlots.get(`${layoutId}:${p.x}:${p.y}:${p.dir}`) || 0) <= now
-    );
+    const allSchemePos = schemeTablePositions();
+    const MAX_PLACE_PER_ROUND = 12;
     const MAX_PLACE_ATTEMPTS = 12;
-    let attempts = 0;
-    let lastError = '';
+    let placedCount = 0;
 
-    for (const p of unblockedProbes) {
-      if (attempts >= MAX_PLACE_ATTEMPTS) return 0;
-      attempts += 1;
-      const placedItem = {
-        instance_id: num(candidate.instance_id),
-        item_id: num(candidate.item_id),
-        placement: { zone_id: zoneId, position_x: p.x, position_y: p.y, direction: p.dir },
-      };
-      try {
-        await this.saveLayoutWithPreview(layoutId, String(layout.name || ''), {
-          added: [placedItem],
-        });
-        if (!Array.isArray(layout.furnitures)) layout.furnitures = [];
-        layout.furnitures.push({
-          instance_id: placedItem.instance_id,
-          item_id: placedItem.item_id,
-          level: num(candidate.level) || 1,
-          placement: placedItem.placement,
-        });
-        this.log(`[餐厅] 自动摆放桌椅 (${p.x},${p.y})`);
-        return 1;
-      } catch (error) {
-        if (isBusyError(error)) {
-          this.noteError('自动摆放', error);
-          return 0;
+    for (const candidate of candidates) {
+      if (this.isBusyPaused() || placedCount >= MAX_PLACE_PER_ROUND) break;
+      const now = Date.now();
+      const freePositions = allSchemePos.filter((pos) => !occupied.has(`${pos.x}:${pos.y}`));
+      const probeQueue = [];
+      const seenProbe = new Set();
+      for (const pos of freePositions) {
+        const dir = Number.isFinite(pos.direction) ? pos.direction : defaultDir;
+        const k = `${pos.x}:${pos.y}:${dir}`;
+        if (!seenProbe.has(k)) {
+          seenProbe.add(k);
+          probeQueue.push({ x: pos.x, y: pos.y, dir });
         }
-        lastError = String(error?.message || error || '');
-        this.failedPlacementSlots.set(`${layoutId}:${p.x}:${p.y}:${p.dir}`, Date.now() + PLACEMENT_BACKOFF_MS);
+      }
+      for (const pos of freePositions) {
+        if (!Number.isFinite(defaultDir) || defaultDir === pos.direction) continue;
+        const k = `${pos.x}:${pos.y}:${defaultDir}`;
+        if (!seenProbe.has(k)) {
+          seenProbe.add(k);
+          probeQueue.push({ x: pos.x, y: pos.y, dir: defaultDir });
+        }
+      }
+
+      const unblockedProbes = probeQueue.filter(
+        (p) => (this.failedPlacementSlots.get(`${layoutId}:${p.x}:${p.y}:${p.dir}`) || 0) <= now
+      );
+      let attempts = 0;
+      let lastError = '';
+      let placedThis = false;
+
+      for (const p of unblockedProbes) {
+        if (attempts >= MAX_PLACE_ATTEMPTS || this.isBusyPaused()) break;
+        attempts += 1;
+        const placedItem = {
+          instance_id: num(candidate.instance_id),
+          item_id: num(candidate.item_id),
+          placement: { zone_id: zoneId, position_x: p.x, position_y: p.y, direction: p.dir },
+        };
+        try {
+          await this.saveLayoutWithPreview(layoutId, String(layout.name || ''), {
+            added: [placedItem],
+          }, wallet);
+          layout.furnitures.push({
+            instance_id: placedItem.instance_id,
+            item_id: placedItem.item_id,
+            level: num(candidate.level) || 1,
+            placement: placedItem.placement,
+          });
+          placedIds.add(placedItem.instance_id);
+          occupied.add(`${p.x}:${p.y}`);
+          placedCount += 1;
+          placedThis = true;
+          this.log(`[餐厅] 自动摆放桌椅 (${p.x},${p.y})`);
+          break;
+        } catch (error) {
+          if (isBusyError(error)) {
+            this.noteError('自动摆放', error);
+            return placedCount;
+          }
+          lastError = String(error?.message || error || '');
+          this.failedPlacementSlots.set(`${layoutId}:${p.x}:${p.y}:${p.dir}`, Date.now() + PLACEMENT_BACKOFF_MS);
+        }
+      }
+
+      if (!placedThis) {
+        if (attempts < MAX_PLACE_ATTEMPTS) {
+          this.placementBlockedUntil = Date.now() + PLACEMENT_BACKOFF_MS;
+          const reason = lastError ? `，原因: ${lastError}` : '';
+          this.log(`[餐厅] 自动摆放未找到服务端接受的桌位（本轮探测 ${attempts} 次${reason}），10 分钟后再试`);
+        }
+        break;
       }
     }
-
-    this.placementBlockedUntil = Date.now() + PLACEMENT_BACKOFF_MS;
-    const reason = lastError ? `，原因: ${lastError}` : '';
-    this.log(`[餐厅] 自动摆放未找到服务端接受的桌位（本轮探测 ${attempts} 次${reason}），10 分钟后再试`);
-    return 0;
+    return placedCount;
   }
 
-  // 11a-skin1. 自动解锁最高装扮分皮肤（严格仅限美食金币 1034，绝不花点券/钻石）
-  async autoUnlockBestSkin(restaurant, inventoryReply, wallet) {
+  // 11a-skin. 自动应用及解锁最高装扮分皮肤（对齐 qq-farm-bot-render b24e193：先批量应用已解锁，再通过 PreviewSaveLayout + SaveLayout 解锁高分皮肤，仅花美食金币 1034）
+  async autoApplyBestSkins(restaurant, inventoryReply, wallet = null) {
     if (this.isBusyPaused()) return 0;
     const layout = restaurant?.layout;
     if (!layout?.layout_id) return 0;
     const level = num(restaurant?.profile?.level);
     const decorLevel = num(restaurant?.score?.decor_level);
-    const now = Date.now();
     const unlocked = new Set((inventoryReply?.skin_ids || []).map((id) => num(id)).filter((id) => id > 0));
-    const goods = Array.isArray(inventoryReply?.skin_goods) ? inventoryReply.skin_goods : [];
-    let best = null;
+    const skinGoodsByItem = new Map(
+      (Array.isArray(inventoryReply?.skin_goods) ? inventoryReply.skin_goods : [])
+        .map((r) => [num(r?.item_id), r])
+        .filter(([id]) => id > 0)
+    );
+    let totalApplied = 0;
 
-    for (const item of layout.furnitures || []) {
-      const furniture = furnitureOf(item.item_id);
-      if (!furniture) continue;
-      const skins = furnitureSkinsOf(furniture.id);
-      if (!skins.length) continue;
-      const currentScore = Math.max(
-        0,
-        ...skins.filter((row) => unlocked.has(num(row.id))).map((row) => num(row.score))
-      );
-      for (const row of goods) {
-        if (!row || row.owned || !row.unlocked) continue;
-        const goodsId = num(row.id);
-        if (!goodsId || (this.blockedShopGoods.get(goodsId) || 0) > now) continue;
-        if (num(row.limit_count) > 0 && num(row.bought_num) >= num(row.limit_count)) continue;
-        const skin = skins.find(
-          (entry) => num(entry.id) === num(row.item_id) || num(entry.id) === goodsId
-        );
-        if (!skin || num(skin.score) <= currentScore) continue;
-        const shop = shopGoodsOf(goodsId);
-        if (shop?.conds && !conditionMet(shop.conds, level, decorLevel)) continue;
-        const currencyId = num(shop?.price_id || row.price_id || row.currency_id || FOOD_COIN_ID);
-        if (FORBIDDEN_CURRENCY_IDS.has(currencyId) || currencyId !== FOOD_COIN_ID) continue;
-        const price = num(shop?.price_count || row.price);
-        if (price > 0 && wallet.balance < price) continue;
-        if (
-          !best ||
-          num(skin.score) > num(best.skin.score) ||
-          (num(skin.score) === num(best.skin.score) && price < best.price)
-        ) {
-          best = { row, goodsId, skin, price };
+    // 阶段 1：先把所有已解锁的最高装扮分皮肤一次性批量套用到全部已摆放家具（含本轮新摆桌椅）
+    if (unlocked.size > 0) {
+      const updated = [];
+      const targetRefs = [];
+      for (const item of layout.furnitures || []) {
+        const cfg = furnitureOf(item.item_id);
+        if (!cfg || !item.placement) continue;
+        const candidates = furnitureSkinsOf(cfg.id).filter((row) => unlocked.has(num(row.id)));
+        if (!candidates.length) continue;
+        const currentId = num(item.skin?.skin_id);
+        const currentSkin = candidates.find((row) => num(row.id) === currentId) || candidates[0];
+        const best = candidates.reduce((a, b) => (num(b.score) > num(a.score) ? b : a), currentSkin);
+        if (num(best.id) === currentId) continue;
+        updated.push({
+          instance_id: num(item.instance_id),
+          item_id: num(item.item_id),
+          placement: item.placement,
+          skin: { skin_id: num(best.id) },
+        });
+        targetRefs.push({ item, skinId: num(best.id) });
+      }
+      if (updated.length > 0) {
+        try {
+          await this.saveLayoutWithPreview(num(layout.layout_id), String(layout.name || ''), { updated }, wallet);
+          for (const ref of targetRefs) {
+            ref.item.skin = { skin_id: ref.skinId };
+          }
+          totalApplied += updated.length;
+          this.log(`[餐厅] 自动应用最高装扮分皮肤 x${updated.length}`);
+        } catch (error) {
+          this.noteError('自动换肤', error);
+          if (this.isBusyPaused()) return totalApplied;
         }
       }
     }
-    if (!best) return 0;
-    await this.guard.waitAction();
-    try {
-      await this.client.call(SHOP_SVC, 'BuyGoods', {
-        goods_id: best.goodsId,
-        num: 1,
-        price: best.price,
-      });
-      wallet.balance = Math.max(0, wallet.balance - best.price);
-      this.log(`[餐厅] 解锁最高装扮分皮肤 #${num(best.skin.id)}（装扮分 ${num(best.skin.score)}，-${best.price} 美食金币）`);
-      return 1;
-    } catch (error) {
-      const msg = String(error?.message || error || '');
-      if (msg.includes('1004003') || msg.includes('商品未解锁') || msg.includes('1031001')) {
-        this.blockedShopGoods.set(best.goodsId, Date.now() + 30 * 60_000);
-      }
-      this.noteError(`解锁皮肤(商品#${best.goodsId})`, error);
-    }
-    return 0;
-  }
 
-  // 11a-skin2. 自动应用已解锁的最高装扮分皮肤（通过 PreviewSaveLayout + SaveLayout 保存）
-  async autoApplyBestSkins(restaurant, inventoryReply) {
-    if (this.isBusyPaused()) return 0;
-    const layout = restaurant?.layout;
-    if (!layout?.layout_id) return 0;
-    const unlocked = new Set((inventoryReply?.skin_ids || []).map((id) => num(id)).filter((id) => id > 0));
-    if (!unlocked.size) return 0;
-
-    const updated = [];
-    const targetRefs = [];
+    // 阶段 2：尝试通过 PreviewSaveLayout + SaveLayout 解锁并应用更高装扮分的未拥有皮肤（每轮最多解锁 1 款，严格仅花美食金币 1034）
+    const now = Date.now();
     for (const item of layout.furnitures || []) {
+      if (this.isBusyPaused()) break;
       const cfg = furnitureOf(item.item_id);
       if (!cfg || !item.placement) continue;
-      const candidates = furnitureSkinsOf(cfg.id).filter((row) => unlocked.has(num(row.id)));
-      if (!candidates.length) continue;
+      const skins = furnitureSkinsOf(cfg.id)
+        .filter((row) => !row.isDisabled && num(row.score) >= 0)
+        .sort((a, b) => num(b.score) - num(a.score));
       const currentId = num(item.skin?.skin_id);
-      const currentSkin = candidates.find((row) => num(row.id) === currentId) || candidates[0];
-      const best = candidates.reduce((a, b) => (num(b.score) > num(a.score) ? b : a), currentSkin);
-      if (num(best.id) === currentId) continue;
-      updated.push({
-        instance_id: num(item.instance_id),
-        item_id: num(item.item_id),
-        placement: item.placement,
-        skin: { skin_id: num(best.id) },
-      });
-      targetRefs.push({ item, skinId: num(best.id) });
-    }
-    if (!updated.length) return 0;
+      const currentScore = num(skins.find((row) => num(row.id) === currentId)?.score);
 
-    try {
-      await this.saveLayoutWithPreview(num(layout.layout_id), String(layout.name || ''), { updated });
-      for (const ref of targetRefs) {
-        ref.item.skin = { skin_id: ref.skinId };
+      for (const skin of skins) {
+        const skinId = num(skin.id);
+        if (num(skin.score) <= currentScore) break;
+        if (unlocked.has(skinId)) continue;
+        if ((this.blockedSkins.get(skinId) || 0) > now) continue;
+
+        const goods = shopGoodsByItemId(skinId, 10);
+        if (!goods || !conditionMet(goods.conds, level, decorLevel)) continue;
+        const invRow = skinGoodsByItem.get(skinId);
+        if (invRow && num(invRow.limit_count) > 0 && num(invRow.bought_num) >= num(invRow.limit_count)) continue;
+
+        const currencyId = num(goods.price_id || FOOD_COIN_ID);
+        if (currencyId === DIAMOND_ID || (currencyId !== FOOD_COIN_ID && currencyId !== VOUCHER_ID)) continue;
+        const price = num(goods.price_count);
+        const balance = currencyId === FOOD_COIN_ID
+          ? (wallet ? wallet.balance : await this.getItemBalance(FOOD_COIN_ID))
+          : await this.getVoucherSpendable();
+        if (price > 0 && balance < price) continue;
+
+        const entry = {
+          instance_id: num(item.instance_id),
+          item_id: num(item.item_id),
+          placement: item.placement,
+          skin: { skin_id: skinId },
+        };
+        const change = { updated: [entry] };
+        try {
+          const { coinCost, voucherCost } = await this.saveLayoutWithPreview(
+            num(layout.layout_id),
+            String(layout.name || ''),
+            change,
+            wallet
+          );
+          item.skin = { skin_id: skinId };
+          unlocked.add(skinId);
+          totalApplied += 1;
+          const costParts = [];
+          if (coinCost > 0) costParts.push(`-${coinCost} 美食金币`);
+          if (voucherCost > 0) costParts.push(`-${voucherCost} 点券`);
+          const costNote = costParts.length ? `，${costParts.join('，')}` : '';
+          this.log(`[餐厅] 解锁并应用最高装扮分皮肤 #${skinId}（装扮分 ${num(skin.score)}${costNote}）`);
+          return totalApplied;
+        } catch (error) {
+          if (isBusyError(error)) {
+            this.noteError('自动换肤', error);
+            return totalApplied;
+          }
+          const text = String(error?.message || error || '');
+          // 仅在保存回包提示 1004003/未解锁 时回退尝试一次 ShopService.BuyGoods
+          if (/1004003|未解锁/.test(text) && num(goods.id) > 0 && (this.blockedShopGoods.get(num(goods.id)) || 0) <= now) {
+            try {
+              const curBal = currencyId === FOOD_COIN_ID
+                ? (wallet ? wallet.balance : await this.getItemBalance(FOOD_COIN_ID))
+                : await this.getVoucherSpendable();
+              if (price <= 0 || curBal >= price) {
+                await this.guard.waitAction();
+                await this.client.call(SHOP_SVC, 'BuyGoods', {
+                  goods_id: num(goods.id),
+                  num: 1,
+                  price,
+                });
+                if (currencyId === FOOD_COIN_ID && wallet && price > 0) {
+                  wallet.balance = Math.max(0, wallet.balance - price);
+                }
+                await this.saveLayoutWithPreview(num(layout.layout_id), String(layout.name || ''), change, wallet);
+                item.skin = { skin_id: skinId };
+                unlocked.add(skinId);
+                totalApplied += 1;
+                const unitLabel = currencyId === VOUCHER_ID ? '点券' : '美食金币';
+                this.log(`[餐厅] 购买并应用最高装扮分皮肤 #${skinId}（装扮分 ${num(skin.score)}，-${price} ${unitLabel}）`);
+                return totalApplied;
+              }
+            } catch (fallbackError) {
+              if (isBusyError(fallbackError)) {
+                this.noteError('自动换肤', fallbackError);
+                return totalApplied;
+              }
+              this.blockedShopGoods.set(num(goods.id), Date.now() + 30 * 60_000);
+              error = fallbackError;
+            }
+          }
+          this.blockedSkins.set(skinId, Date.now() + 30 * 60_000);
+          this.noteError(`解锁换肤(#${skinId})`, error);
+        }
       }
-      this.log(`[餐厅] 自动应用最高装扮分皮肤 x${updated.length}`);
-      return updated.length;
-    } catch (error) {
-      this.noteError('自动换肤', error);
-      return 0;
     }
+    return totalApplied;
   }
 
-  // 11b. 自动购买已解锁且未拥有的桌椅（严格仅限美食金币 1034，绝不花点券/钻石）
+  // 11b. 自动购买已解锁且未拥有的桌椅（允许美食金币 1034 与点券 1002，绝不花钻石 1004）
   async autoBuyFurniture(inventoryReply, wallet, restaurant = null) {
     if (this.isBusyPaused()) return 0;
     const level = num(restaurant?.profile?.level);
@@ -1640,11 +1754,16 @@ export class RestaurantActions {
       if (num(row.limit_count) > 0 && num(row.bought_num) >= num(row.limit_count)) continue;
 
       const shop = shopGoodsOf(id);
-      if (shop?.conds && restaurant && !conditionMet(shop.conds, level, decorLevel)) continue;
+      if (!shop || (restaurant && !conditionMet(shop.conds, level, decorLevel))) continue;
       const currencyId = num(shop?.price_id || row.price_id || row.currency_id || FOOD_COIN_ID);
-      if (FORBIDDEN_CURRENCY_IDS.has(currencyId) || currencyId !== FOOD_COIN_ID) continue;
+      if (currencyId === DIAMOND_ID || (currencyId !== FOOD_COIN_ID && currencyId !== VOUCHER_ID)) continue;
       const price = num(shop?.price_count || row.price);
-      if (price <= 0 || wallet.balance < price) continue;
+      if (price <= 0) continue;
+      if (currencyId === FOOD_COIN_ID) {
+        if (wallet.balance < price) continue;
+      } else if ((await this.getVoucherSpendable()) < price) {
+        continue;
+      }
 
       await this.guard.waitAction();
       try {
@@ -1653,8 +1772,9 @@ export class RestaurantActions {
           num: 1,
           price,
         });
-        wallet.balance -= price;
-        this.log(`[餐厅] 自动购买桌椅 ${row.name || cfg.furniture_type}（-${price} 美食金币）`);
+        if (currencyId === FOOD_COIN_ID) wallet.balance = Math.max(0, wallet.balance - price);
+        const unitLabel = currencyId === VOUCHER_ID ? '点券' : '美食金币';
+        this.log(`[餐厅] 自动购买桌椅 ${row.name || cfg.furniture_type}（-${price} ${unitLabel}）`);
         return 1;
       } catch (error) {
         const msg = String(error?.message || error || '');
@@ -1668,27 +1788,42 @@ export class RestaurantActions {
     return 0;
   }
 
-  // 11c. 自动扩建餐厅 & 升级家具（仅花美食金币 1034，绝不花点券/钻石）
+  // 11c. 自动扩建餐厅 & 升级家具（允许美食金币 1034 与点券 1002，绝不花钻石 1004）
   async autoBuild(restaurant, wallet) {
     const level = num(restaurant?.profile?.level);
     const decorLevel = num(restaurant?.score?.decor_level);
+
+    const checkBuildCosts = async (costs) => {
+      if (hasForbiddenDecorCost(costs)) return { ok: false, coinCost: 0, voucherCost: 0 };
+      const coinCost = costs.find((c) => num(c.id) === FOOD_COIN_ID)?.count || 0;
+      const voucherCost = costs.find((c) => num(c.id) === VOUCHER_ID)?.count || 0;
+      if (coinCost > wallet.balance) return { ok: false, coinCost, voucherCost };
+      if (voucherCost > 0) {
+        const spendable = await this.getVoucherSpendable();
+        if (voucherCost > spendable) return { ok: false, coinCost, voucherCost };
+      }
+      return { ok: true, coinCost, voucherCost };
+    };
 
     const expansion = restaurant?.expansion || {};
     const nextExp = TABLES.expansionMap.get(num(expansion.count) + 1);
     if (nextExp && conditionMet(nextExp.conds, level, decorLevel)) {
       const costs = parseCosts(nextExp.items);
-      const coinCost = costs.find((c) => c.id === FOOD_COIN_ID)?.count || 0;
-      if (!hasForbiddenCost(costs) && coinCost <= wallet.balance) {
+      const { ok, coinCost, voucherCost } = await checkBuildCosts(costs);
+      if (ok) {
         const size = Math.max(1, num(nextExp.size) || 1);
         for (const cells of [{ x_cells: size, y_cells: 0 }, { x_cells: 0, y_cells: size }]) {
           await this.guard.waitAction();
           try {
             await this.rpc('RestaurantBuildService', 'ExpandLayout', cells);
-            wallet.balance -= coinCost;
+            wallet.balance = Math.max(0, wallet.balance - coinCost);
             restaurant.expansion = { ...expansion, count: num(expansion.count) + 1 };
             this.placementBlockedUntil = 0;
             this.failedPlacementSlots.clear();
-            this.log(`[餐厅] 自动扩建餐厅 ×${size}`);
+            const costParts = [];
+            if (coinCost > 0) costParts.push(`-${coinCost} 美食金币`);
+            if (voucherCost > 0) costParts.push(`-${voucherCost} 点券`);
+            this.log(`[餐厅] 自动扩建餐厅 ×${size}${costParts.length ? `（${costParts.join('，')}）` : ''}`);
             return 1;
           } catch (error) {
             if (isBusyError(error)) {
@@ -1722,17 +1857,20 @@ export class RestaurantActions {
       if (!need || !conditionMet(need.cond, level, decorLevel)) continue;
 
       const costs = parseCosts(need.items_need);
-      const coinCost = costs.find((c) => c.id === FOOD_COIN_ID)?.count || 0;
-      if (hasForbiddenCost(costs) || coinCost > wallet.balance) continue;
+      const { ok, coinCost, voucherCost } = await checkBuildCosts(costs);
+      if (!ok) continue;
 
       await this.guard.waitAction();
       try {
         const reply = await this.rpc('RestaurantBuildService', 'UpgradeFurniture', {
           instance_id: num(item.instance_id),
         });
-        wallet.balance -= coinCost;
+        wallet.balance = Math.max(0, wallet.balance - coinCost);
         item.level = num(reply?.furniture?.level) || nextLv;
-        this.log(`[餐厅] 自动升级家具：${cfg.furniture_type} Lv.${curLv}→${nextLv}`);
+        const costParts = [];
+        if (coinCost > 0) costParts.push(`-${coinCost} 美食金币`);
+        if (voucherCost > 0) costParts.push(`-${voucherCost} 点券`);
+        this.log(`[餐厅] 自动升级家具：${cfg.furniture_type} Lv.${curLv}→${nextLv}${costParts.length ? `（${costParts.join('，')}）` : ''}`);
         return 1;
       } catch (error) {
         if (isBusyError(error)) {
@@ -1880,20 +2018,8 @@ export class RestaurantActions {
             this.noteError('读取建筑库存', e);
           }
           if (inventoryReply && !this.isBusyPaused()) {
-            if (CONFIG.farm.restaurantAutoSkin) {
-              // 优先用美食金币(1034)通过 ShopService.BuyGoods 解锁最高装扮分皮肤（绝不花点券/钻石），解锁后刷新库存再应用
-              const unlockedSkin = await this.autoUnlockBestSkin(restaurant, inventoryReply, wallet);
-              if (unlockedSkin) {
-                buildCount += unlockedSkin;
-                try {
-                  inventoryReply = await this.rpc('RestaurantBuildService', 'GetBuildInventory', {});
-                } catch (e) {
-                  this.noteError('读取建筑库存', e);
-                }
-              }
-              buildCount += await this.autoApplyBestSkins(restaurant, inventoryReply);
-            }
-            const placed = await this.autoPlaceFurniture(restaurant, inventoryReply);
+            // 先一次性摆清仓库中所有未摆放桌椅，再统一换最高装扮分皮肤（新摆桌椅当轮直接换好）
+            const placed = await this.autoPlaceFurniture(restaurant, inventoryReply, wallet);
             buildCount += placed;
             if (!placed && Date.now() >= this.placementBlockedUntil && !this.isBusyPaused()) {
               const bought = await this.autoBuyFurniture(inventoryReply, wallet, restaurant);
@@ -1901,11 +2027,14 @@ export class RestaurantActions {
                 buildCount += bought;
                 try {
                   inventoryReply = await this.rpc('RestaurantBuildService', 'GetBuildInventory', {});
-                  buildCount += await this.autoPlaceFurniture(restaurant, inventoryReply);
+                  buildCount += await this.autoPlaceFurniture(restaurant, inventoryReply, wallet);
                 } catch (e) {
                   this.noteError('读取建筑库存', e);
                 }
               }
+            }
+            if (CONFIG.farm.restaurantAutoSkin && !this.isBusyPaused()) {
+              buildCount += await this.autoApplyBestSkins(restaurant, inventoryReply, wallet);
             }
           }
           for (let round = 0; round < MAX_BUILD_ROUNDS && !this.isBusyPaused(); round++) {
