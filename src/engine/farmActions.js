@@ -66,6 +66,18 @@ export class FarmActions {
   constructor(client) {
     this.client = client;
     this.fertilizerEmptyUntil = new Map();
+    this.fertilizerEmptyLoggedAt = new Map();
+  }
+
+  noteFertilizerEmpty(fertilizerId, label, actionText) {
+    const id = Number(fertilizerId);
+    const now = Date.now();
+    this.fertilizerEmptyUntil.set(id, now + 5 * 60 * 1000);
+    const lastLogged = this.fertilizerEmptyLoggedAt.get(id) || 0;
+    if (now - lastLogged >= 2 * 60 * 60 * 1000) {
+      this.fertilizerEmptyLoggedAt.set(id, now);
+      console.log(`[Action] ${label}容器已空，暂缓${actionText}（补充后自动恢复，2 小时内不再重复提示）`);
+    }
   }
 
   getServerNowMs() {
@@ -399,6 +411,7 @@ export class FarmActions {
         continue;
       }
 
+      const batchPlantedIds = [];
       for (const layout of layouts) {
         await pause();
         try {
@@ -410,9 +423,7 @@ export class FarmActions {
               },
             ],
           });
-          console.log(
-            `[Action] 种植${seed.plantSize > 1 ? ` ${seed.plantSize}x${seed.plantSize}` : ''}地块 #${layout.landIds.join(',')} (${seed.name} / ID=${seed.seedId})`
-          );
+          batchPlantedIds.push(...layout.landIds);
           plantedIds.push(layout.anchorLandId);
           const usedSet = new Set(layout.landIds);
           remaining = remaining.filter((id) => !usedSet.has(id));
@@ -425,6 +436,14 @@ export class FarmActions {
           );
           break;
         }
+      }
+      if (batchPlantedIds.length > 0) {
+        const sizeTag = seed.plantSize > 1 ? ` ${seed.plantSize}x${seed.plantSize}` : '';
+        console.log(
+          batchPlantedIds.length > 1
+            ? `[Action] 批量种植${sizeTag} ${batchPlantedIds.length} 块地 (${seed.name} / ID=${seed.seedId})`
+            : `[Action] 种植${sizeTag}地块 #${batchPlantedIds[0]} (${seed.name} / ID=${seed.seedId})`
+        );
       }
     }
 
@@ -501,6 +520,7 @@ export class FarmActions {
           }
           console.log(`[Action] 商店购买种子: ${getSeedName(target.seedId)} (ID=${target.seedId}) x${buyNum}`);
 
+          const batchPlantedIds = [];
           for (const layout of layouts) {
             await pause();
             try {
@@ -512,7 +532,7 @@ export class FarmActions {
                   },
                 ],
               });
-              console.log(`[Action] 种植地块 #${layout.landIds.join(',')} (${getSeedName(target.seedId)} / ID=${target.seedId})`);
+              batchPlantedIds.push(...layout.landIds);
               plantedIds.push(layout.anchorLandId);
               const usedSet = new Set(layout.landIds);
               remaining = remaining.filter((id) => !usedSet.has(id));
@@ -522,6 +542,13 @@ export class FarmActions {
               emit(`[农田] 商店种子 ${getSeedName(target.seedId)} 种植跳过: ${e.message}`, 'WARN');
               break;
             }
+          }
+          if (batchPlantedIds.length > 0) {
+            console.log(
+              batchPlantedIds.length > 1
+                ? `[Action] 批量种植 ${batchPlantedIds.length} 块地 (${getSeedName(target.seedId)} / ID=${target.seedId})`
+                : `[Action] 种植地块 #${batchPlantedIds[0]} (${getSeedName(target.seedId)} / ID=${target.seedId})`
+            );
           }
         }
       } catch (e) {
@@ -571,13 +598,13 @@ export class FarmActions {
           fertilizer_id: fertilizerId,
         });
         this.fertilizerEmptyUntil.delete(Number(fertilizerId));
+        this.fertilizerEmptyLoggedAt.delete(Number(fertilizerId));
         appliedTypes += 1;
         console.log(`[Action] 一键批量施${label} (${ids.length} 块)`);
       } catch (e) {
         const msg = String(e?.message || '');
         if (msg.includes('1000019') || msg.includes('容器不足') || msg.includes('容器为空')) {
-          console.warn(`[Action] ${label}容器已空，5 分钟内暂停施${label}`);
-          this.fertilizerEmptyUntil.set(Number(fertilizerId), Date.now() + 5 * 60 * 1000);
+          this.noteFertilizerEmpty(fertilizerId, label, `施${label}`);
           continue;
         }
         if (msg.includes('1001024') || msg.includes('1001025')) {
@@ -651,6 +678,7 @@ export class FarmActions {
           fertilizer_id: 1012,
         });
         this.fertilizerEmptyUntil.delete(1012);
+        this.fertilizerEmptyLoggedAt.delete(1012);
         rounds += 1;
 
         // 根据回包里的最新阶段，踢掉已经成熟或枯萎的地块
@@ -673,8 +701,7 @@ export class FarmActions {
       } catch (e) {
         const msg = String(e?.message || '');
         if (msg.includes('1000019') || msg.includes('容器不足') || msg.includes('容器为空')) {
-          console.warn('[Action] 有机化肥容器已空，5 分钟内暂停有机催熟');
-          this.fertilizerEmptyUntil.set(1012, Date.now() + 5 * 60 * 1000);
+          this.noteFertilizerEmpty(1012, '有机化肥', '有机催熟');
           break;
         }
         // 部分地块已成熟导致本批被拒：刷新土地筛出仍在生长的地块后继续批量催熟

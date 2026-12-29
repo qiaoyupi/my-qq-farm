@@ -676,8 +676,8 @@ export class DailyActions {
       const check = await this.client.call(SHARE_SVC, 'CheckCanShare', {});
       if (check?.can_share) {
         await this.guard.waitAction();
-        await this.client.call(SHARE_SVC, 'ReportShare', { field_1: 1, field_4: 42 });
-        await this.client.call(SHARE_SVC, 'ClaimShareReward', { field_1: true });
+        await this.client.call(SHARE_SVC, 'ReportShare', { share_id: 1, doc_id: 42 });
+        await this.client.call(SHARE_SVC, 'ClaimShareReward', { share_id: 1 });
         this.log('[福利] 已领取每日分享礼包');
       }
     } catch {

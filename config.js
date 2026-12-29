@@ -64,7 +64,7 @@ export const CONFIG = {
     autoRestaurant: true,                     // 自动餐厅总开关
     restaurantCheckSeconds: 60,               // 餐厅巡查间隔（秒，支持 10~300 秒；优先于 restaurantCheckMinutes）
     restaurantCheckMinutes: 5,                // 兼容旧配置（仅当 restaurantCheckSeconds 未配置时生效）
-    restaurantRestockThresholdPercent: 20,    // 菜品库存低于该百分比时自动补满
+    restaurantRestockThresholdPercent: 50,    // 菜品库存低于该百分比时自动一键补满
     restaurantAutoOrders: true,               // 自动下单、上菜、结账（含多轮复查）
     restaurantAutoRestock: true,              // 自动上架空槽位 + 自动补货
     restaurantAutoResearch: true,             // 自动研发新菜谱（仅用美食金币 1034）
@@ -75,8 +75,11 @@ export const CONFIG = {
     restaurantEventClaim: true,               // 自动领开业大吉、爆单计划（仅免费档）、餐厅相聚奖励
     restaurantAutoTasks: true,                // 自动领餐厅成长/每日任务（支持 1.5/2 倍分享奖励）
     restaurantAutoDailyGift: true,            // 自动领餐厅商城每日免费礼包
+    restaurantAutoShare: true,                // 自动上报餐厅每日分享并领每日分享奖励与商城分享礼包
     restaurantAutoBuild: true,                // 满足条件且美食金币足够时自动买/摆桌椅、扩建与升级家具
     restaurantAutoSkin: true,                 // 自动应用已解锁的最高装扮分家具皮肤（暂不自动购买未解锁皮肤）
+    restaurantAutoBuyVoucherDecor: true,      // 允许用点券(1002)优先购买餐厅商城装扮/皮肤（绝不花钻石 1004，用完即停）
+    restaurantVoucherMinReserve: 0,           // 餐厅点券保留底线（0=用完即停，可按需设保底如 500）
     restaurantAutoSocial: true,               // 自动清理自己/好友餐厅垃圾与社交道具、好友餐厅蹭饭
 
     // 好友互动（默认开启：按摘要过滤，单次操作约 1.6 秒拟人间隔；夜间由调度器按类隔离 2~5 分钟）

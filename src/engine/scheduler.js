@@ -47,6 +47,7 @@ export class FarmScheduler {
     this.lastFarmDoneAt = 0;
     this.lastRanchDoneAt = 0;
     this.lastPushWakeAt = 0;
+    this.lastWakeLogAt = 0;
     this.lastCodeRetry = { code: '', at: 0 };
 
     this.client.onKickout = (reason) => {
@@ -183,17 +184,14 @@ export class FarmScheduler {
     if (target === 'farm') {
       const delayMs = randBetween(700, 1000);
       this.nextFarmAt = now;
-      this.log(`[农田] 收到服务端推送：${desc}，${(delayMs / 1000).toFixed(1)} 秒后唤醒检查`);
       this.scheduleNext(delayMs, '土地推送');
     } else if (target === 'ranch') {
       const delayMs = randBetween(1000, 1600);
       this.nextRanchAt = now;
-      this.log(`[牧场] 收到服务端推送：${desc}，${(delayMs / 1000).toFixed(1)} 秒后唤醒检查`);
       this.scheduleNext(delayMs, '牧场推送');
     } else if (target === 'daily') {
       const delayMs = randBetween(1000, 1600);
       this.nextDailyAt = now;
-      this.log(`[日常] 收到服务端推送：${desc}，${(delayMs / 1000).toFixed(1)} 秒后唤醒检查`);
       this.scheduleNext(delayMs, '日常推送');
     }
   }
@@ -830,8 +828,10 @@ export class FarmScheduler {
       this.state = 'SLEEPING';
       const wakeTimeStr = new Date(Date.now() + waitMs).toLocaleTimeString();
 
-      if (!this.initialRunDone || isNight || farmOpCount > 0 || this.logSeq > beforeLogSeq) {
+      const nowDone = Date.now();
+      if (!this.initialRunDone || isNight || nowDone - this.lastWakeLogAt >= 30 * 60_000) {
         this.initialRunDone = true;
+        this.lastWakeLogAt = nowDone;
         this.log(
           `${isNight ? '[夜间低频] ' : ''}本轮巡查完成，下次唤醒: ${wakeTimeStr}（${reason}）`
         );
