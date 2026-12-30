@@ -634,7 +634,11 @@ export class FarmClient {
         entry.resolve(decoded);
       } catch (decodeErr) {
         if (entry.tolerantDecode) {
-          entry.resolve({ __decodeFailed: true });
+          entry.resolve({
+            __decodeFailed: true,
+            __decodeError: decodeErr.message,
+            __rawHex: msg.body ? Buffer.from(msg.body).toString('hex') : '',
+          });
         } else {
           entry.reject(decodeErr);
         }

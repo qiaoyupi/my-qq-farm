@@ -51,10 +51,22 @@ message UseReply {
     UseTakeoutReply takeout = 102;
 }
 
+message UseTakeoutDishDetail {
+    int64 dish_id = 1;
+    int64 sold_count = 2;
+    int64 coin = 3;
+    int64 exp = 4;
+}
+
 message UseTakeoutReply {
-    repeated corepb.Item used_items = 1;
-    repeated corepb.Item items = 2;
-    int64 completed = 3;
+    int64 used_count = 1;
+    int64 sold_count = 2;
+    int64 coin = 3;
+    int64 exp = 4;
+    repeated UseTakeoutDishDetail dishes = 5;
+    gamepb.restaurantpb.DishSlots dish_slots = 6;
+    int64 total_coin = 7;
+    int64 total_exp = 8;
 }
 
 message RandomPackUseRsp {

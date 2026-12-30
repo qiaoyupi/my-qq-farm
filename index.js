@@ -17,7 +17,7 @@ import { sendAlert } from './src/notify/notifier.js';
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const REF_REPOS = ['qq-farm-bot-li', 'qq-farm-bot-render'];
+const REF_REPOS = ['qq-farm-bot-li'];
 
 async function checkSingleRefRepo(repoName) {
   const refDir = path.join(__dirname, repoName);
