@@ -32,6 +32,7 @@ const PLACEMENT_BACKOFF_MS = 10 * 60_000;
 const DECOR_FULL_BACKOFF_MS = 10 * 60_000;
 const STUDY_BLOCK_MS = 6 * 60 * 60_000;
 const STUDY_BUSY_COOLDOWN_MS = 30 * 60_000;
+const WAGE_BLOCK_MS = 60 * 60_000;
 const MAX_BUILD_ROUNDS = 6;
 const MAX_ORDER_POLL_ROUNDS = 3;
 const MAX_STUDY_SLOTS = 3;
@@ -304,6 +305,7 @@ export class RestaurantActions {
     this.blockedSkins = new Map();
     this.blockedMallGoods = new Map();
     this.blockedEventClaims = new Map();
+    this.blockedWageIds = new Map();
     this.shareGiftDoneDate = '';
     this.shareGiftLastTryAt = 0;
     this.trashThrowDoneDate = '';
@@ -991,8 +993,15 @@ export class RestaurantActions {
     return recalledCount > 0 ? '完成偷师' : '';
   }
 
-  // 5. 自动领取兼职工资 + 雇佣记录工资（统一合并调用 ClaimWage，使用 64 位整数字符串防精度丢失）
+  // 5. 自动领取兼职工资 + 雇佣记录工资（逐条 ClaimWage + 1054321 静默冷却，使用 64 位整数字符串防精度丢失）
   async autoStaffClaim() {
+    const now = Date.now();
+    const nowMs = this.client.getServerTimeMs ? this.client.getServerTimeMs() : now;
+    const toEndMs = (raw) => {
+      const v = num(raw);
+      return v > 0 ? (v < 100_000_000_000 ? v * 1000 : v) : 0;
+    };
+
     const reply = await this.rpc(
       'RestaurantStaffService',
       'GetEmployOverview',
@@ -1001,12 +1010,14 @@ export class RestaurantActions {
       'GetEmployOverviewResponse'
     );
     const active = reply?.employee_state?.active || [];
-    const idSet = new Set(
-      active
-        .filter((r) => num(r.status) === 2)
-        .map((r) => validInt64Id(r.employment_id))
-        .filter(Boolean)
-    );
+    const idSet = new Set();
+    for (const r of active) {
+      if (num(r?.status) !== 2) continue;
+      const endMs = toEndMs(r?.end_at ?? r?.end_time);
+      if (endMs > 0 && endMs > nowMs) continue;
+      const id = validInt64Id(r?.employment_id);
+      if (id && (this.blockedWageIds.get(id) || 0) <= now) idSet.add(id);
+    }
 
     try {
       const recReply = await this.rpc(
@@ -1016,14 +1027,14 @@ export class RestaurantActions {
         'GetEmploymentRecordsRequest',
         'GetEmploymentRecordsResponse'
       );
-      const nowMs = this.client.getServerTimeMs ? this.client.getServerTimeMs() : Date.now();
       for (const r of recReply?.records || []) {
-        if (num(r?.claimed_at) !== 0 || (r?.claimable_rewards || []).length === 0) continue;
-        const rawEnd = num(r?.end_at ?? r?.end_time ?? 0);
-        const endMs = rawEnd > 0 ? (rawEnd < 100_000_000_000 ? rawEnd * 1000 : rawEnd) : 0;
-        if (endMs > 0 && endMs > nowMs) continue;
+        if (num(r?.claimed_at) !== 0) continue;
+        const rewards = Array.isArray(r?.claimable_rewards) ? r.claimable_rewards : [];
+        if (!rewards.some((rw) => num(rw?.id) > 0 && num(rw?.count) > 0)) continue;
+        const endMs = toEndMs(r?.end_at ?? r?.end_time);
+        if (endMs <= 0 || endMs > nowMs) continue;
         const id = validInt64Id(r?.employment_id);
-        if (id) idSet.add(id);
+        if (id && (this.blockedWageIds.get(id) || 0) <= now) idSet.add(id);
       }
     } catch (e) {
       this.noteError('读取雇佣记录', e);
@@ -1032,15 +1043,29 @@ export class RestaurantActions {
     const wageIds = [...idSet];
     if (wageIds.length === 0) return 0;
 
-    await this.guard.waitAction();
-    await this.rpc(
-      'RestaurantStaffService',
-      'ClaimWage',
-      { employment_ids: wageIds },
-      'ClaimWageRequest',
-      'ClaimWageResponse'
-    );
-    return wageIds.length;
+    let claimed = 0;
+    for (const id of wageIds) {
+      if (this.isBusyPaused()) break;
+      await this.guard.waitAction();
+      try {
+        await this.rpc(
+          'RestaurantStaffService',
+          'ClaimWage',
+          { employment_ids: [id] },
+          'ClaimWageRequest',
+          'ClaimWageResponse'
+        );
+        claimed += 1;
+      } catch (e) {
+        const msg = String(e?.message || e || '');
+        if (/1054321|无待领工资/.test(msg)) {
+          this.blockedWageIds.set(id, Date.now() + WAGE_BLOCK_MS);
+          continue;
+        }
+        this.noteError('领兼职工资', e);
+      }
+    }
+    return claimed;
   }
 
   // 5.5 清理自家餐厅垃圾与社交道具
