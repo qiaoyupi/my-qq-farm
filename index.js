@@ -86,9 +86,15 @@ scheduleDailyRefCheck();
 startHotReloadServer(scheduler);
 scheduler.start();
 
-process.on('SIGINT', () => {
-  console.log('\n[Main] 收到退出信号，正在优雅关闭...');
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n[Main] 收到退出信号(${signal})，正在优雅关闭...`);
   if (refCheckTimer) clearTimeout(refCheckTimer);
   scheduler.stop();
   process.exit(0);
-});
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

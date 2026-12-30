@@ -31,6 +31,7 @@ const BUSY_LOG_GAP_MS = 60_000;
 const PLACEMENT_BACKOFF_MS = 10 * 60_000;
 const DECOR_FULL_BACKOFF_MS = 10 * 60_000;
 const STUDY_BLOCK_MS = 6 * 60 * 60_000;
+const STUDY_BUSY_COOLDOWN_MS = 30 * 60_000;
 const MAX_BUILD_ROUNDS = 6;
 const MAX_ORDER_POLL_ROUNDS = 3;
 const MAX_STUDY_SLOTS = 3;
@@ -296,6 +297,7 @@ export class RestaurantActions {
     this.blockedResearch = new Map();
     this.recipeTrials = new Map();
     this.studyBlocked = new Map();
+    this.studyBusyUntil = 0;
     this.friendVisitBlocked = new Map();
     this.lastKnownLevel = 0;
     this.blockedShopGoods = new Map();
@@ -875,6 +877,10 @@ export class RestaurantActions {
       }
     }
 
+    if (recalledCount > 0) {
+      this.studyBusyUntil = 0;
+    }
+
     const activeRecords = records.filter((r) => {
       const state = num(r.state);
       if (state !== 1 && state !== 2) return false;
@@ -882,8 +888,22 @@ export class RestaurantActions {
       return !(dispatchId && recalledIds.has(dispatchId));
     });
     let activeCount = activeRecords.length;
-    if (activeCount >= MAX_STUDY_SLOTS) {
+    const now = Date.now();
+    if (activeCount >= MAX_STUDY_SLOTS || now < this.studyBusyUntil) {
       return recalledCount > 0 ? '完成偷师' : '';
+    }
+
+    const masteredDishIds = new Set();
+    try {
+      const overview = await this.getRecipeOverview();
+      const rawRecipes = overview?.recipes || {};
+      const recipeList = Array.isArray(rawRecipes) ? rawRecipes : Object.values(rawRecipes);
+      for (const row of recipeList) {
+        const did = num(row?.dish_id);
+        if (did > 0 && num(row?.recipe_state) === 2) masteredDishIds.add(did);
+      }
+    } catch {
+      // 读取菜谱总览失败时仅按熟练度上限与等级兜底
     }
 
     const activeDishIds = new Set(activeRecords.map((r) => num(r.dish_id)).filter((id) => id > 0));
@@ -891,7 +911,6 @@ export class RestaurantActions {
     let foodCoinBalance = await this.getItemBalance(FOOD_COIN_ID);
 
     const friends = Array.isArray(friendsInput) ? friendsInput : await this.getFilteredFriends();
-    const now = Date.now();
     const dispatchedNames = [];
 
     for (const friend of friends) {
@@ -912,7 +931,7 @@ export class RestaurantActions {
           const cand = candidates
             .filter((r) => {
               const dishId = num(r.dish_id);
-              if (dishId <= 0 || activeDishIds.has(dishId)) return false;
+              if (dishId <= 0 || activeDishIds.has(dishId) || masteredDishIds.has(dishId)) return false;
               if (num(r.total_proficiency) >= num(r.proficiency_cap)) return false;
               const dish = TABLES.dishMap.get(dishId);
               if (restaurantLevel > 0 && dish) {
@@ -955,6 +974,7 @@ export class RestaurantActions {
       } catch (e) {
         const msg = String(e?.message || e || '');
         if (/1054105|正在其他好友家偷师/.test(msg)) {
+          this.studyBusyUntil = Date.now() + STUDY_BUSY_COOLDOWN_MS;
           break;
         }
         if (isFriendRestaurantRefusedError(e)) {

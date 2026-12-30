@@ -6,6 +6,7 @@ const VISIT_SVC = 'gamepb.visitpb.VisitService';
 const PLANT_SVC = 'gamepb.plantpb.PlantService';
 const PHASE_MATURE = 6;
 const SCAN_INTERVAL_MS = 2 * 60 * 1000;
+const FRIEND_INVALID_COOLDOWN_MS = 30 * 60 * 1000;
 const HELP_LIMIT_OP_IDS = [10001, 10002, 10005, 10006, 10007];
 const PROTECT_DOG_ID = 90021;
 
@@ -33,6 +34,7 @@ export class FriendActions {
     this.lastResetDate = todayKey();
     this.operationLimits = new Map();
     this.friendDogMap = new Map();
+    this.friendCooldownUntil = new Map();
     this.canGetHelpExp = true;
     this.nextFriendIndex = 0;
   }
@@ -139,10 +141,21 @@ export class FriendActions {
     });
     if (!allFriends.length) return { visited: 0, totalHelp: 0, totalSteal: 0 };
 
+    const now = Date.now();
+    const eligibleFriends = allFriends.filter((f) => {
+      const gid = Number(f?.gid || 0);
+      if (gid <= 0) return false;
+      const until = this.friendCooldownUntil.get(gid) || 0;
+      if (until > now) return false;
+      if (until > 0) this.friendCooldownUntil.delete(gid);
+      return true;
+    });
+    if (!eligibleFriends.length) return { visited: 0, totalHelp: 0, totalSteal: 0 };
+
     // 优先利用好友摘要只访问有可偷/可帮扶的好友（帮扶经验满后过滤普通纯帮扶，但保留已确认养护主犬的好友）
-    const hasPlantSummary = allFriends.some((f) => Boolean(f.plant));
+    const hasPlantSummary = eligibleFriends.some((f) => Boolean(f.plant));
     const candidates = hasPlantSummary
-      ? allFriends
+      ? eligibleFriends
           .map((f) => {
             const p = f.plant;
             if (!p) return null;
@@ -153,7 +166,7 @@ export class FriendActions {
             return canSteal || canHelp ? { friend: f, canSteal, canHelp } : null;
           })
           .filter(Boolean)
-      : allFriends.map((f) => ({
+      : eligibleFriends.map((f) => ({
           friend: f,
           canSteal: true,
           canHelp: this.isHelpAllowedForFriend(f.gid),
@@ -195,10 +208,12 @@ export class FriendActions {
     const nowMs = this.client.getServerTimeMs ? this.client.getServerTimeMs() : Date.now();
     let helpCount = 0;
     let stealCount = 0;
+    let enteredHost = false;
 
     await this.guard.waitAction();
     try {
       const enter = await this.client.call(VISIT_SVC, 'Enter', { host_gid: gid, reason: 2 });
+      enteredHost = true;
       this.recordFriendDog(gid, enter);
       const lands = enter?.lands || [];
       const slaveIds = new Set();
@@ -290,18 +305,41 @@ export class FriendActions {
       }
       if (stealIds.length > 0) {
         await this.guard.waitAction();
-        const stealReply = await this.client
-          .call(PLANT_SVC, 'Harvest', { land_ids: stealIds, host_gid: gid, is_all: false })
-          .catch(() => null);
-        if (stealReply) {
-          this.updateOperationLimits(stealReply.operation_limits);
-          stealCount += stealIds.length;
+        try {
+          const stealReply = await this.client.call(PLANT_SVC, 'Harvest', {
+            land_ids: stealIds,
+            host_gid: gid,
+            is_all: false,
+          });
+          if (stealReply) {
+            this.updateOperationLimits(stealReply.operation_limits);
+            stealCount += stealIds.length;
+          }
+        } catch {
+          // 批量偷菜因个别地块被摘走(如 1001040)整包失败时，降级逐块偷取
+          if (stealIds.length > 1) {
+            for (const landId of stealIds) {
+              await this.guard.waitAction();
+              const singleReply = await this.client
+                .call(PLANT_SVC, 'Harvest', { land_ids: [landId], host_gid: gid, is_all: false })
+                .catch(() => null);
+              if (singleReply) {
+                this.updateOperationLimits(singleReply.operation_limits);
+                stealCount += 1;
+              }
+            }
+          }
         }
       }
-    } catch {
-      // 单个好友访问失败跳过
+    } catch (e) {
+      const msg = String(e?.message || '');
+      if (/1002002|非好友|不是好友|无权限|访问受限/i.test(msg)) {
+        this.friendCooldownUntil.set(gid, Date.now() + FRIEND_INVALID_COOLDOWN_MS);
+      }
     } finally {
-      await this.client.call(VISIT_SVC, 'Leave', { host_gid: gid }, 5000).catch(() => {});
+      if (enteredHost && (!this.client.isConnected || this.client.isConnected())) {
+        await this.client.call(VISIT_SVC, 'Leave', { host_gid: gid }, 5000).catch(() => {});
+      }
     }
     return { helpCount, stealCount };
   }
