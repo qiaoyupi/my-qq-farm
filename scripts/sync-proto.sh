@@ -6,11 +6,11 @@ REPO_URL="${1:-https://github.com/muyuewang/qq-farm-bot-li.git}"
 
 if [ -d "$REF_DIR/.git" ]; then
   BRANCH="$(git -C "$REF_DIR" symbolic-ref --short HEAD 2>/dev/null || echo main)"
-  git -C "$REF_DIR" fetch --depth 1 origin "$BRANCH"
+  git -C "$REF_DIR" fetch origin "$BRANCH"
   git -C "$REF_DIR" reset --hard "origin/$BRANCH"
 else
   rm -rf "$REF_DIR"
-  git clone --depth 1 "$REPO_URL" "$REF_DIR"
+  git clone "$REPO_URL" "$REF_DIR"
 fi
 
 PROTO_SRC="$REF_DIR/core/src/proto"

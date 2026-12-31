@@ -27,7 +27,7 @@ async function checkSingleRefRepo(repoName) {
     execFileAsync('git', ['-C', refDir, ...args], { timeout: 8000 }).then((r) => r.stdout.trim());
 
   try {
-    await git(['fetch', '--depth=1', 'origin', '--quiet']);
+    await git(['fetch', 'origin', '--quiet']);
     const localHead = await git(['rev-parse', 'HEAD']);
     const upstreamHead = await git(['rev-parse', '@{u}']).catch(() =>
       git(['rev-parse', 'origin/HEAD'])
